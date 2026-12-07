@@ -25,7 +25,7 @@
         <redisson.version>3.38.0</redisson.version>
         <resilience4j.version>2.2.0</resilience4j.version>
         <pgvector.version>0.1.6</pgvector.version>
-        <testcontainers.version>1.20.1</testcontainers.version>
+        <testcontainers.version>1.21.4</testcontainers.version>
     </properties>
 
     <repositories>
