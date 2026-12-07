@@ -152,8 +152,16 @@ public class WebhookIngressController {
             Instant.now()
         );
 
-        // 5. Asynchronous Fast-Ack to Kafka
-        producerService.sendInboundRaw(ingestPayload, false);
+        // 5. Durable fast-ack: wait for the broker (acks=all) before answering 202. A 202 must mean
+        //    "stored"; if Kafka cannot confirm, the provider gets 503 and retries on its side.
+        try {
+            producerService.await(producerService.sendInboundRaw(ingestPayload, false), "ingest of " + deliveryId);
+        } catch (WebhookProducerService.PublishFailedException e) {
+            log.error("Ingest of {} not confirmed by Kafka: {}", deliveryId, e.getMessage());
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .header(HttpHeaders.RETRY_AFTER, "5")
+                .body(Map.of("error", "Temporarily unable to accept webhooks; retry later"));
+        }
 
         // 6. Record metrics and return 202 Accepted (<15ms SLA target)
         metricsService.incrementIngested(tenantId.toString(), provider);

@@ -35,6 +35,28 @@ public interface WebhookDeliveryRepository extends JpaRepository<WebhookDelivery
 
     long countByStatus(DeliveryStatus status);
 
+    @Query("SELECT d.status FROM WebhookDelivery d WHERE d.id = :id")
+    Optional<DeliveryStatus> findStatusById(@Param("id") UUID id);
+
+    /**
+     * Claims due auto-replays. SKIP LOCKED lets several app instances poll without
+     * double-claiming; the claim commits together with the caller's replay transaction.
+     */
+    @Modifying
+    @Query(value = """
+        UPDATE webhook_deliveries
+           SET next_auto_replay_at = NULL,
+               auto_replay_count   = auto_replay_count + 1
+         WHERE id IN (SELECT id FROM webhook_deliveries
+                       WHERE next_auto_replay_at <= now()
+                         AND status = 'DEAD_LETTER'
+                       ORDER BY next_auto_replay_at
+                       LIMIT :limit
+                       FOR UPDATE SKIP LOCKED)
+        RETURNING id
+        """, nativeQuery = true)
+    List<UUID> claimDueAutoReplays(@Param("limit") int limit);
+
     @Transactional
     @Modifying(clearAutomatically = true)
     @Query("UPDATE WebhookDelivery d SET d.status = :status, d.retryCount = :retryCount, d.updatedAt = CURRENT_INSTANT WHERE d.id = :id")

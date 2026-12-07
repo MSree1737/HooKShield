@@ -31,28 +31,25 @@ public class DlqConsumer {
     @KafkaListener(
         topics = KafkaConfig.TOPIC_DEAD_LETTER_QUEUE,
         groupId = KafkaConfig.CONSUMER_GROUP_DLQ,
-        containerFactory = "kafkaListenerContainerFactory"
+        containerFactory = KafkaConfig.RECORD_FACTORY
     )
     public void processDlq(@Payload WebhookIngestPayload payload,
                            @Header(name = "X-Error-Message", required = false) byte[] errorBytes,
                            @Header(name = "X-Http-Status-Code", required = false) byte[] statusCodeBytes,
                            Acknowledgment ack) {
-        try {
-            String errorMessage = errorBytes != null ? new String(errorBytes, StandardCharsets.UTF_8) : "Unknown Error";
-            Integer statusCode = null;
-
-            if (statusCodeBytes != null) {
-                try {
-                    statusCode = Integer.parseInt(new String(statusCodeBytes, StandardCharsets.UTF_8));
-                } catch (NumberFormatException ignored) {}
+        String errorMessage = errorBytes != null ? new String(errorBytes, StandardCharsets.UTF_8) : "Unknown Error";
+        Integer statusCode = null;
+        if (statusCodeBytes != null) {
+            try {
+                statusCode = Integer.parseInt(new String(statusCodeBytes, StandardCharsets.UTF_8));
+            } catch (NumberFormatException ignored) {
+                // leave null
             }
-
-            log.warn("DLQ Consumer received dead-lettered delivery {}. Starting AI root-cause diagnosis.", payload.deliveryId());
-            aiDiagnosticService.triageFailure(payload, errorMessage, statusCode);
-        } catch (Exception e) {
-            log.error("Failed to process DLQ event for delivery {}: {}", payload.deliveryId(), e.getMessage(), e);
-        } finally {
-            ack.acknowledge();
         }
+
+        log.warn("DLQ Consumer received dead-lettered delivery {}. Starting AI root-cause diagnosis.", payload.deliveryId());
+        // Exceptions propagate: the container retries with back-off, then parks the record.
+        aiDiagnosticService.triageFailure(payload, errorMessage, statusCode);
+        ack.acknowledge();
     }
 }

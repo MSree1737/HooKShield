@@ -23,6 +23,8 @@ public class ResilienceConfig {
             .waitDurationInOpenState(Duration.ofSeconds(30))
             .permittedNumberOfCallsInHalfOpenState(5)
             .automaticTransitionFromOpenToHalfOpenEnabled(true)
+            // A 4xx means the host is up and answering; it must not trip the host's breaker.
+            .ignoreExceptions(org.springframework.web.client.HttpClientErrorException.class)
             .build();
     }
 

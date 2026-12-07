@@ -117,7 +117,24 @@ resilience4j:
         baseConfig: default
 
 hookshield:
+  retry:
+    # One delay per retry tier (webhook-retry-1m / -5m / -15m). Must have exactly 3 entries.
+    delays: 1m,5m,15m
+    # Longest single partition pause while waiting for a retry to become due.
+    max-pause: 30s
+  dispatch:
+    connect-timeout: 5s
+    read-timeout: 10s
   kafka:
+    consumer-concurrency: ${HOOKSHIELD_KAFKA_CONSUMER_CONCURRENCY:6}
+    # How long the broker may take to confirm a send before ingress answers 503 / a consumer retries.
+    send-timeout: 5s
+    # Infrastructure-failure back-off before a record is moved to webhook-parking-lot.
+    error-backoff-max-elapsed: 15m
+    topic-retention:
+      main: 7d
+      dlq: 30d
+    # NOTE: topic names are constants in KafkaConfig; this block is informational only.
     topics:
       inbound-raw: webhook-inbound-raw
       dispatch-queue: webhook-dispatch-queue
@@ -128,4 +145,6 @@ hookshield:
   ai:
     similarity-threshold: 0.12 # Cosine distance <= 0.12 represents >= 88% similarity
     auto-replay-cooling-minutes: 30
+    auto-replay-max-attempts: 1
+    auto-replay-poll-interval: PT30S
     mock-enabled: ${HOOKSHIELD_AI_MOCK_ENABLED:false}
