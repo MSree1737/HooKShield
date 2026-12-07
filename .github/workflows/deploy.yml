@@ -26,7 +26,7 @@ jobs:
     outputs:
       image: ${{ steps.meta.outputs.image }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - id: meta
         run: |
           owner="${GITHUB_REPOSITORY_OWNER,,}"
@@ -60,7 +60,7 @@ jobs:
       IMAGE: ${{ needs.image.outputs.image }}
       DEPLOY_DIR: /opt/hookshield
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Configure SSH
         env:
           SSH_KEY: ${{ secrets.VM_SSH_KEY }}
@@ -85,6 +85,7 @@ jobs:
         run: |
           # The job token can pull the private image for the duration of this job. It goes over
           # stdin, never into a command line (visible in the VM's process list).
+          # shellcheck disable=SC2029  # $GHCR_USER is meant to expand locally
           printf '%s' "$GHCR_TOKEN" | ssh "$TARGET" "docker login ghcr.io -u '$GHCR_USER' --password-stdin >/dev/null"
           rc=0
           # shellcheck disable=SC2029
