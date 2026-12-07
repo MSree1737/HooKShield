@@ -42,6 +42,7 @@ public class WebhookDispatcherService {
     private final WebhookProducerService producerService;
     private final WebhookDeliveryRepository deliveryRepository;
     private final MetricsService metricsService;
+    private final OutboundTargetValidator targetValidator;
     private final TransactionTemplate transactionTemplate;
     private final List<Duration> retryDelays;
 
@@ -54,6 +55,7 @@ public class WebhookDispatcherService {
                                     WebhookProducerService producerService,
                                     WebhookDeliveryRepository deliveryRepository,
                                     MetricsService metricsService,
+                                    OutboundTargetValidator targetValidator,
                                     PlatformTransactionManager transactionManager,
                                     @Value("${hookshield.retry.delays:1m,5m,15m}") List<Duration> retryDelays) {
         if (retryDelays.size() != RETRY_TOPICS.length) {
@@ -66,6 +68,7 @@ public class WebhookDispatcherService {
         this.producerService = producerService;
         this.deliveryRepository = deliveryRepository;
         this.metricsService = metricsService;
+        this.targetValidator = targetValidator;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
     }
 
@@ -82,6 +85,15 @@ public class WebhookDispatcherService {
         }
 
         String targetEndpoint = payload.targetEndpoint();
+
+        // Re-check at send time: DNS may now point the host at an internal address.
+        var targetProblem = targetValidator.check(targetEndpoint);
+        if (targetProblem.isPresent()) {
+            log.warn("Blocked dispatch of {}: {}", payload.deliveryId(), targetProblem.get());
+            handleDispatchFailure(payload, "Blocked target endpoint: " + targetProblem.get(), 400);
+            return;
+        }
+
         String host = extractHost(targetEndpoint);
         CircuitBreaker circuitBreaker = circuitBreakerRegistry.circuitBreaker(host);
 

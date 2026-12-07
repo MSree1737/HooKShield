@@ -1,11 +1,13 @@
 package com.hookshield.controller;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hookshield.domain.record.WebhookIngestPayload;
 import com.hookshield.domain.record.WebhookIngestResponse;
 import com.hookshield.service.*;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -16,29 +18,64 @@ import java.time.Instant;
 import java.util.*;
 
 /**
- * Ultra-low latency (<15ms) ingestion gateway controller running on Java 21 Virtual Threads.
- * Performs HMAC signature verification, Redis-backed rate limiting, and fast-ack Kafka dispatch.
+ * Ingestion gateway. Order matters for security and cost:
+ * <ol>
+ *   <li>Tenant/provider config lookup (Redis cache, PostgreSQL fallback)</li>
+ *   <li>HMAC signature verification - unauthenticated requests stop here and cannot consume
+ *       the tenant's rate-limit budget</li>
+ *   <li>Per-tenant rate limit</li>
+ *   <li>Body (size, JSON) and target endpoint validation (SSRF guard)</li>
+ *   <li>Publish to Kafka and wait for the broker ack, then 202</li>
+ * </ol>
+ * No CORS: providers call server-to-server, and the dashboard is same-origin.
  */
 @RestController
 @RequestMapping("/api/v1/webhooks")
-@CrossOrigin(origins = "*")
 public class WebhookIngressController {
 
     private static final Logger log = LoggerFactory.getLogger(WebhookIngressController.class);
+
+    /**
+     * Inbound headers never forwarded to subscribers: hop-by-hop headers, credentials, the
+     * provider signatures (they authenticate the provider to HookShield, not to the subscriber),
+     * proxy metadata, and HookShield control headers.
+     */
+    private static final Set<String> NON_FORWARDED_HEADERS = Set.of(
+        "host", "content-length", "connection", "keep-alive", "transfer-encoding", "te", "trailer",
+        "upgrade", "proxy-authorization", "proxy-connection", "authorization", "cookie",
+        "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-real-ip", "via",
+        "forwarded", "stripe-signature", "x-hub-signature", "x-hub-signature-256",
+        "x-shopify-hmac-sha256", "x-signature", "x-hookshield-target-endpoint", "expect"
+    );
 
     private final TenantSecretCacheService secretCacheService;
     private final RateLimitingService rateLimitingService;
     private final WebhookProducerService producerService;
     private final MetricsService metricsService;
+    private final OutboundTargetValidator targetValidator;
+    private final ObjectMapper objectMapper;
+    private final String defaultTarget;
+    private final int maxPayloadBytes;
+    private final long signatureToleranceSeconds;
 
     public WebhookIngressController(TenantSecretCacheService secretCacheService,
                                     RateLimitingService rateLimitingService,
                                     WebhookProducerService producerService,
-                                    MetricsService metricsService) {
+                                    MetricsService metricsService,
+                                    OutboundTargetValidator targetValidator,
+                                    ObjectMapper objectMapper,
+                                    @Value("${hookshield.dispatch.default-target:}") String defaultTarget,
+                                    @Value("${hookshield.ingest.max-payload-bytes:1048576}") int maxPayloadBytes,
+                                    @Value("${hookshield.ingest.signature-tolerance-seconds:300}") long signatureToleranceSeconds) {
         this.secretCacheService = secretCacheService;
         this.rateLimitingService = rateLimitingService;
         this.producerService = producerService;
         this.metricsService = metricsService;
+        this.targetValidator = targetValidator;
+        this.objectMapper = objectMapper;
+        this.defaultTarget = defaultTarget;
+        this.maxPayloadBytes = maxPayloadBytes;
+        this.signatureToleranceSeconds = signatureToleranceSeconds;
     }
 
     @PostMapping(
@@ -55,26 +92,32 @@ public class WebhookIngressController {
 
         long startTime = System.nanoTime();
 
-        // 1. Retrieve tenant provider configuration from Redis cache (with PostgreSQL fallback)
+        // 1. Tenant provider configuration
         Optional<TenantSecretCacheService.CachedProviderConfig> configOpt =
             secretCacheService.getConfig(tenantId, provider);
-
         if (configOpt.isEmpty()) {
             log.warn("Ingestion rejected: No active configuration for tenant {} and provider {}", tenantId, provider);
-            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
-                .body(Map.of("error", "Tenant or provider configuration not found or inactive"));
+            return error(HttpStatus.UNAUTHORIZED, "Tenant or provider configuration not found or inactive");
         }
-
         TenantSecretCacheService.CachedProviderConfig config = configOpt.get();
 
-        // 2. High-Throughput Token Bucket Rate Limiting
-        boolean withinQuota = rateLimitingService.tryAcquire(
-            tenantId,
-            config.rateLimitPerSecond(),
-            config.burstCapacity()
-        );
+        // 2. Signature first: only the configured header for this provider is accepted.
+        String payloadContent = rawPayload != null ? rawPayload : "";
+        if (payloadContent.length() > maxPayloadBytes) {
+            return error(HttpStatus.PAYLOAD_TOO_LARGE, "Payload exceeds " + maxPayloadBytes + " bytes");
+        }
+        String signatureHeaderValue = request.getHeader(config.headerSignatureKey());
+        boolean validSignature = HmacSignatureVerifier.verify(
+            payloadContent, config.hmacSecret(), signatureHeaderValue,
+            System.currentTimeMillis() / 1000, signatureToleranceSeconds);
+        if (!validSignature) {
+            log.warn("HMAC verification failed for tenant {} and provider {} (header {} {})",
+                tenantId, provider, config.headerSignatureKey(), signatureHeaderValue == null ? "missing" : "present");
+            return error(HttpStatus.UNAUTHORIZED, "Invalid cryptographic signature");
+        }
 
-        if (!withinQuota) {
+        // 3. Rate limit (authenticated traffic only)
+        if (!rateLimitingService.tryAcquire(tenantId, config.rateLimitPerSecond(), config.burstCapacity())) {
             log.warn("Tenant {} exceeded configured rate limit ({} req/s, burst {})",
                 tenantId, config.rateLimitPerSecond(), config.burstCapacity());
             return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
@@ -82,36 +125,29 @@ public class WebhookIngressController {
                 .body(Map.of("error", "Rate limit quota exceeded for tenant"));
         }
 
-        // 3. Cryptographic HMAC-SHA256 Signature Verification
-        String signatureHeaderName = config.headerSignatureKey();
-        String signatureHeaderValue = request.getHeader(signatureHeaderName);
-
-        // Fallback checks for standard headers if header name differs slightly
-        if (signatureHeaderValue == null) {
-            signatureHeaderValue = request.getHeader("X-Hub-Signature-256");
+        // 4a. Body must be JSON (stored as jsonb; a non-JSON body would fail downstream forever)
+        if (payloadContent.isBlank()) {
+            return error(HttpStatus.BAD_REQUEST, "Empty payload");
         }
-        if (signatureHeaderValue == null) {
-            signatureHeaderValue = request.getHeader("Stripe-Signature");
-        }
-        if (signatureHeaderValue == null) {
-            signatureHeaderValue = request.getHeader("X-Signature");
+        try {
+            objectMapper.readTree(payloadContent);
+        } catch (Exception e) {
+            return error(HttpStatus.BAD_REQUEST, "Payload must be valid JSON");
         }
 
-        String payloadContent = rawPayload != null ? rawPayload : "";
-        boolean validSignature = HmacSignatureVerifier.verify(
-            payloadContent,
-            config.hmacSecret(),
-            signatureHeaderValue
-        );
-
-        if (!validSignature) {
-            log.warn("HMAC verification failed for tenant {} and provider {}. Header: {}",
-                tenantId, provider, signatureHeaderName);
-            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
-                .body(Map.of("error", "Invalid cryptographic signature"));
+        // 4b. Target endpoint + SSRF guard
+        String resolvedTargetEndpoint = targetEndpoint != null && !targetEndpoint.isBlank()
+            ? targetEndpoint
+            : request.getHeader("X-HookShield-Target-Endpoint");
+        if (resolvedTargetEndpoint == null || resolvedTargetEndpoint.isBlank()) {
+            resolvedTargetEndpoint = defaultTarget;
+        }
+        Optional<String> targetProblem = targetValidator.check(resolvedTargetEndpoint);
+        if (targetProblem.isPresent()) {
+            log.warn("Rejected target endpoint for tenant {}: {}", tenantId, targetProblem.get());
+            return error(HttpStatus.BAD_REQUEST, "Invalid target endpoint: " + targetProblem.get());
         }
 
-        // 4. Extract external event ID and destination target
         String externalEventId = request.getHeader("X-Event-ID");
         if (externalEventId == null || externalEventId.isBlank()) {
             externalEventId = request.getHeader("X-GitHub-Delivery");
@@ -119,38 +155,25 @@ public class WebhookIngressController {
         if (externalEventId == null || externalEventId.isBlank()) {
             externalEventId = UUID.randomUUID().toString();
         }
-
-        String resolvedTargetEndpoint = targetEndpoint != null && !targetEndpoint.isBlank()
-            ? targetEndpoint
-            : request.getHeader("X-HookShield-Target-Endpoint");
-
-        if (resolvedTargetEndpoint == null || resolvedTargetEndpoint.isBlank()) {
-            resolvedTargetEndpoint = "http://localhost:8080/api/v1/webhooks/mock-subscriber";
+        if (externalEventId.length() > 150) {
+            return error(HttpStatus.BAD_REQUEST, "Event ID longer than 150 characters");
         }
 
-        // Collect request headers
         Map<String, String> forwardedHeaders = new HashMap<>();
         Enumeration<String> headerNames = request.getHeaderNames();
         if (headerNames != null) {
             while (headerNames.hasMoreElements()) {
                 String header = headerNames.nextElement();
-                forwardedHeaders.put(header, request.getHeader(header));
+                if (!NON_FORWARDED_HEADERS.contains(header.toLowerCase(Locale.ROOT))) {
+                    forwardedHeaders.put(header, request.getHeader(header));
+                }
             }
         }
 
         UUID deliveryId = UUID.randomUUID();
-
         WebhookIngestPayload ingestPayload = new WebhookIngestPayload(
-            deliveryId,
-            tenantId,
-            provider,
-            externalEventId,
-            payloadContent,
-            resolvedTargetEndpoint,
-            forwardedHeaders,
-            0,
-            Instant.now()
-        );
+            deliveryId, tenantId, provider, externalEventId, payloadContent,
+            resolvedTargetEndpoint, forwardedHeaders, 0, Instant.now());
 
         // 5. Durable fast-ack: wait for the broker (acks=all) before answering 202. A 202 must mean
         //    "stored"; if Kafka cannot confirm, the provider gets 503 and retries on its side.
@@ -163,36 +186,15 @@ public class WebhookIngressController {
                 .body(Map.of("error", "Temporarily unable to accept webhooks; retry later"));
         }
 
-        // 6. Record metrics and return 202 Accepted (<15ms SLA target)
         metricsService.incrementIngested(tenantId.toString(), provider);
-
         long latencyMillis = (System.nanoTime() - startTime) / 1_000_000;
-        log.debug("Webhook {} ingested successfully in {} ms", deliveryId, latencyMillis);
-
         return ResponseEntity.status(HttpStatus.ACCEPTED)
             .header("X-HookShield-Delivery-ID", deliveryId.toString())
             .header("X-Ingestion-Latency-Ms", String.valueOf(latencyMillis))
             .body(WebhookIngestResponse.accepted(deliveryId));
     }
 
-    /**
-     * Built-in mock subscriber endpoint for testing outbound dispatch, retries, and DLQ pipelines.
-     * Supports optional status code overrides via ?status=503 or header X-Mock-Status: 503.
-     */
-    @PostMapping(
-        value = "/mock-subscriber",
-        consumes = MediaType.ALL_VALUE,
-        produces = MediaType.APPLICATION_JSON_VALUE
-    )
-    public ResponseEntity<?> mockSubscriber(
-            @RequestBody(required = false) String payload,
-            @RequestParam(name = "status", required = false) Integer statusCodeParam,
-            @RequestHeader(name = "X-Mock-Status", required = false) Integer statusCodeHeader) {
-        int status = statusCodeParam != null ? statusCodeParam : (statusCodeHeader != null ? statusCodeHeader : 200);
-        log.info("Mock subscriber received dispatch: status={}, payload length={}", status, payload != null ? payload.length() : 0);
-        if (status >= 400) {
-            return ResponseEntity.status(status).body(Map.of("error", "Simulated subscriber failure", "statusCode", status));
-        }
-        return ResponseEntity.ok(Map.of("status", "success", "received", true));
+    private static ResponseEntity<Map<String, String>> error(HttpStatus status, String message) {
+        return ResponseEntity.status(status).body(Map.of("error", message));
     }
 }

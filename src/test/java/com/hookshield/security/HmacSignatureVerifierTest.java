@@ -31,13 +31,43 @@ class HmacSignatureVerifierTest {
     }
 
     @Test
-    @DisplayName("Should verify Stripe style header formatted as 't=timestamp,v1=signature'")
+    @DisplayName("Stripe: HMAC over t + '.' + payload with a fresh timestamp is accepted")
     void testValidStripeHeaderSignature() {
-        String hexSignature = HmacSignatureVerifier.computeHmacSha256Hex(PAYLOAD, SECRET);
-        String stripeHeader = "t=1710000000,v1=" + hexSignature;
+        long now = 1_710_000_000L;
+        String stripeHeader = HmacSignatureVerifier.stripeHeader(PAYLOAD, SECRET, now);
+        assertThat(HmacSignatureVerifier.verify(PAYLOAD, SECRET, stripeHeader, now + 10, 300)).isTrue();
+    }
 
-        boolean isValid = HmacSignatureVerifier.verify(PAYLOAD, SECRET, stripeHeader);
-        assertThat(isValid).isTrue();
+    @Test
+    @DisplayName("Stripe: the old scheme (HMAC over payload only) is rejected")
+    void testStripeHeaderSigningOnlyPayloadIsRejected() {
+        long now = 1_710_000_000L;
+        String wrong = "t=" + now + ",v1=" + HmacSignatureVerifier.computeHmacSha256Hex(PAYLOAD, SECRET);
+        assertThat(HmacSignatureVerifier.verify(PAYLOAD, SECRET, wrong, now, 300)).isFalse();
+    }
+
+    @Test
+    @DisplayName("Stripe: a correctly signed but stale timestamp is rejected (replay protection)")
+    void testStripeReplayOutsideTolerance() {
+        long signedAt = 1_710_000_000L;
+        String header = HmacSignatureVerifier.stripeHeader(PAYLOAD, SECRET, signedAt);
+        assertThat(HmacSignatureVerifier.verify(PAYLOAD, SECRET, header, signedAt + 301, 300)).isFalse();
+    }
+
+    @Test
+    @DisplayName("Stripe: any matching v1 among several is accepted (secret rotation)")
+    void testStripeMultipleV1() {
+        long now = 1_710_000_000L;
+        String good = HmacSignatureVerifier.stripeHeader(PAYLOAD, SECRET, now);
+        String header = "t=" + now + ",v1=" + "ab".repeat(32) + "," + good.substring(good.indexOf("v1="));
+        assertThat(HmacSignatureVerifier.verify(PAYLOAD, SECRET, header, now, 300)).isTrue();
+    }
+
+    @Test
+    @DisplayName("Shopify: base64 HMAC over the payload is accepted")
+    void testShopifyBase64() {
+        String b64 = java.util.Base64.getEncoder().encodeToString(HmacSignatureVerifier.computeHmacSha256(PAYLOAD, SECRET));
+        assertThat(HmacSignatureVerifier.verify(PAYLOAD, SECRET, b64)).isTrue();
     }
 
     @Test

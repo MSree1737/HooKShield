@@ -49,8 +49,13 @@ import static org.awaitility.Awaitility.await;
 @EnabledIf("isDockerAvailable")
 class WebhookPipelineIntegrationTest {
 
+    /**
+     * Locally, skip when Docker is absent. In CI (CI=true, set by GitHub Actions) never skip:
+     * if Docker is missing the tests must fail loudly rather than silently pass as "skipped",
+     * which is how this suite went unexecuted before.
+     */
     static boolean isDockerAvailable() {
-        return DockerClientFactory.instance().isDockerAvailable();
+        return System.getenv("CI") != null || DockerClientFactory.instance().isDockerAvailable();
     }
 
     @Container
@@ -77,6 +82,8 @@ class WebhookPipelineIntegrationTest {
         registry.add("hookshield.retry.delays", () -> "1s,1s,1s");
         registry.add("hookshield.retry.max-pause", () -> "500ms");
         registry.add("hookshield.ai.mock-enabled", () -> "true");
+        // The mock subscriber runs inside the app on localhost; allow-list it past the SSRF guard.
+        registry.add("hookshield.dispatch.allowed-hosts", () -> "localhost");
     }
 
     @LocalServerPort
