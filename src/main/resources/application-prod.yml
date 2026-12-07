@@ -23,7 +23,10 @@ spring:
 
   ai:
     openai:
-      api-key: ${OPENAI_API_KEY:}
+      # Spring AI's auto-config rejects an empty key even when it is never used, so an unset key
+      # becomes an explicit placeholder. SpringAiConfig then fails startup with a clear message
+      # unless HOOKSHIELD_AI_MOCK_ENABLED=true (rule-based triage, OpenAI never called).
+      api-key: ${OPENAI_API_KEY:demo-key-not-set}
 
   lifecycle:
     # Graceful shutdown: stop taking requests, finish in-flight ones, let Kafka listeners commit.
