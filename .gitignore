@@ -55,3 +55,4 @@ Thumbs.db
 !.env.example
 *.bundle
 backups/
+loadtest/results/
