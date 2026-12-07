@@ -20,6 +20,8 @@ networks:
     internal: true
 
 volumes:
+  prometheus_data:
+  grafana_data:
   pgdata:
   redisdata:
   kafkadata:
@@ -209,4 +211,47 @@ services:
       resources:
         limits:
           memory: 128m
+    logging: *logging
+
+  # ---- Optional monitoring (docker compose --profile monitoring up -d) ----------------------
+  # Bound to 127.0.0.1 only: reach it with an SSH tunnel, e.g.
+  #   ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 deploy@<vm>
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    profiles: [monitoring]
+    restart: unless-stopped
+    networks: [backend, edge]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+      - --storage.tsdb.retention.size=2GB
+    volumes:
+      - ./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+    logging: *logging
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    networks: [edge]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./deploy/monitoring/grafana/datasource.yml:/etc/grafana/provisioning/datasources/datasource.yml:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    deploy:
+      resources:
+        limits:
+          memory: 192m
     logging: *logging

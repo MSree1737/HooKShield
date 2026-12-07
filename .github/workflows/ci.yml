@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches-ignore: [main]   # main is built + tested by deploy.yml
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      # CI=true (set by Actions) makes the Testcontainers suite fail instead of silently skipping.
+      - name: Build and test (unit + Testcontainers end-to-end)
+        run: mvn -B -ntp verify
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: target/surefire-reports/
+
+  deploy-config:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: docker compose config (prod)
+        run: |
+          cp .env.example .env
+          docker compose -f docker-compose.prod.yml --env-file .env config --quiet
+      - name: Caddyfile validates
+        run: |
+          docker run --rm \
+            -e HOOKSHIELD_DOMAIN=hooks.example.com -e ACME_EMAIL=ci@example.com -e ADMIN_USER=admin \
+            -e ADMIN_PASSWORD_HASH="$(docker run --rm caddy:2.8-alpine caddy hash-password --plaintext ci)" \
+            -e HOOKSHIELD_ADMIN_PROXY_TOKEN=ci \
+            -v "$PWD/deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            caddy:2.8-alpine caddy validate --config /etc/caddy/Caddyfile
+      - name: shellcheck
+        run: shellcheck -x deploy/scripts/*.sh deploy/backup/*.sh deploy/vm/*.sh deploy/kafka/*.sh scripts/*.sh
