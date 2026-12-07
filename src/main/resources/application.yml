@@ -19,9 +19,16 @@ spring:
       connection-timeout: 10000
       validation-timeout: 3000
 
+  flyway:
+    enabled: true
+    # Dev seed (public test secrets) is only on this default list; the prod profile overrides it.
+    locations: classpath:db/migration,classpath:db/dev
+    baseline-on-migrate: true
+    baseline-version: 0
+
   jpa:
     hibernate:
-      ddl-auto: update
+      ddl-auto: validate
     open-in-view: false
     show-sql: false
     properties:

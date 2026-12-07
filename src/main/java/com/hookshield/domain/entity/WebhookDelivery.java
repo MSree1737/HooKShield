@@ -55,6 +55,13 @@ public class WebhookDelivery {
     @Column(nullable = false)
     private Long version;
 
+    /** When the AI triage decided this dead letter is safe to retry; null = nothing scheduled. */
+    @Column(name = "next_auto_replay_at")
+    private Instant nextAutoReplayAt;
+
+    @Column(name = "auto_replay_count", nullable = false)
+    private int autoReplayCount = 0;
+
     public WebhookDelivery() {}
 
     public WebhookDelivery(Tenant tenant, String provider, String externalEventId,
@@ -170,5 +177,21 @@ public class WebhookDelivery {
 
     public void setVersion(Long version) {
         this.version = version;
+    }
+
+    public Instant getNextAutoReplayAt() {
+        return nextAutoReplayAt;
+    }
+
+    public void setNextAutoReplayAt(Instant nextAutoReplayAt) {
+        this.nextAutoReplayAt = nextAutoReplayAt;
+    }
+
+    public int getAutoReplayCount() {
+        return autoReplayCount;
+    }
+
+    public void setAutoReplayCount(int autoReplayCount) {
+        this.autoReplayCount = autoReplayCount;
     }
 }

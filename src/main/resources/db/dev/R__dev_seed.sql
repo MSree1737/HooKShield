@@ -1,4 +1,5 @@
--- HookShield Initial Tenant & Provider Seed Data
+-- DEV ONLY seed data (loaded via spring.flyway.locations in the default profile).
+-- Never loaded in the prod profile: these secrets are public in the repo.
 
 INSERT INTO tenants (id, name, rate_limit_per_second, burst_capacity)
 VALUES
