@@ -1,6 +1,8 @@
 spring:
   application:
     name: hookshield
+  lifecycle:
+    timeout-per-shutdown-phase: 30s
   threads:
     virtual:
       enabled: true
@@ -84,6 +86,7 @@ spring:
 
 server:
   port: 8080
+  shutdown: graceful
   tomcat:
     threads:
       max: 200
@@ -96,7 +99,9 @@ management:
         include: health,info,prometheus,metrics
   endpoint:
     health:
-      show-details: always
+      show-details: always   # dev only; prod profile: never
+      probes:
+        enabled: true
   metrics:
     tags:
       application: hookshield

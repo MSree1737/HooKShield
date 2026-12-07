@@ -85,18 +85,27 @@ public class AiDiagnosticService {
         }
 
         String errorSignature = buildErrorSignature(payload.targetEndpoint(), rawErrorMessage, payload.rawPayload());
-        float[] embedding = embeddingModel.embed(errorSignature);
-        String vectorString = formatVectorAsString(embedding);
+
+        String vectorString = null;
+        try {
+            vectorString = formatVectorAsString(embeddingModel.embed(errorSignature));
+        } catch (Exception e) {
+            // Embedding provider down: still record the incident (unclustered) rather than block the DLQ.
+            log.warn("Embedding failed for delivery {} ({}); recording incident without a cluster",
+                payload.deliveryId(), e.getMessage());
+        }
 
         // 1. Search existing semantic clusters in pgvector via cosine distance (<=> operator)
         Optional<ErrorCluster> matchedCluster = Optional.empty();
-        try {
-            matchedCluster = clusterRepository.findClosestClusterWithinDistance(vectorString, similarityThreshold);
-        } catch (Exception e) {
-            log.warn("pgvector query failed (possibly uninitialized index or mock DB): {}", e.getMessage());
+        if (vectorString != null) {
+            try {
+                matchedCluster = clusterRepository.findClosestClusterWithinDistance(vectorString, similarityThreshold);
+            } catch (Exception e) {
+                log.warn("pgvector query failed: {}", e.getMessage());
+            }
         }
 
-        ErrorCluster cluster;
+        ErrorCluster cluster = null;
         FailureDiagnosis diagnosis;
 
         if (matchedCluster.isPresent()) {
@@ -114,25 +123,21 @@ public class AiDiagnosticService {
                 cluster.getRecommendedAction()
             );
         } else {
-            // 2. Perform zero-shot LLM Root Cause Diagnosis with Spring AI
+            // 2. Zero-shot LLM root-cause diagnosis (rule-based fallback inside)
             diagnosis = performLlmDiagnosis(payload, rawErrorMessage, statusCode);
 
-            String clusterName = "Cluster [" + diagnosis.failureCategory() + "] - " +
-                truncate(rawErrorMessage != null ? rawErrorMessage : "Unknown Error", 80);
-
-            cluster = new ErrorCluster(
-                clusterName,
-                diagnosis.failureCategory(),
-                vectorString,
-                diagnosis.recommendedRemediation(),
-                diagnosis.isSafeToAutoReplay()
-            );
-            try {
-                cluster = clusterRepository.save(cluster);
+            if (vectorString != null) {
+                String clusterName = "Cluster [" + diagnosis.failureCategory() + "] - " +
+                    truncate(rawErrorMessage != null ? rawErrorMessage : "Unknown Error", 80);
+                cluster = clusterRepository.save(new ErrorCluster(
+                    clusterName,
+                    diagnosis.failureCategory(),
+                    vectorString,
+                    diagnosis.recommendedRemediation(),
+                    diagnosis.isSafeToAutoReplay()
+                ));
                 log.info("Created new semantic error cluster '{}' for category {}",
                     cluster.getClusterName(), cluster.getFailureCategory());
-            } catch (Exception e) {
-                log.error("Failed to save new error cluster: {}", e.getMessage());
             }
         }
 

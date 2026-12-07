@@ -1,0 +1,91 @@
+# Production profile (SPRING_PROFILES_ACTIVE=prod). Every secret comes from the environment;
+# see .env.example. Values here are safe defaults, never credentials.
+
+spring:
+  flyway:
+    # Migrations only: the dev seed (db/dev) contains secrets that are public in the repo.
+    locations: classpath:db/migration
+    baseline-on-migrate: false
+
+  datasource:
+    # No defaults for credentials in prod: missing env vars must fail startup.
+    url: ${SPRING_DATASOURCE_URL}
+    username: ${SPRING_DATASOURCE_USERNAME}
+    password: ${SPRING_DATASOURCE_PASSWORD}
+    hikari:
+      # Sized for one VM: Postgres max_connections is 60 in docker-compose.prod.yml.
+      maximum-pool-size: ${DB_POOL_SIZE:20}
+      minimum-idle: 5
+
+  data:
+    redis:
+      password: ${SPRING_DATA_REDIS_PASSWORD}
+
+  ai:
+    openai:
+      api-key: ${OPENAI_API_KEY:}
+
+  lifecycle:
+    # Graceful shutdown: stop taking requests, finish in-flight ones, let Kafka listeners commit.
+    timeout-per-shutdown-phase: 30s
+
+server:
+  shutdown: graceful
+  # Caddy terminates TLS and sets X-Forwarded-*; trust it for scheme/host/client IP.
+  forward-headers-strategy: framework
+  tomcat:
+    threads:
+      max: 200
+    max-swallow-size: 2MB
+  error:
+    include-stacktrace: never
+    include-message: never
+
+management:
+  server:
+    # Actuator on its own port. Caddy exposes only /actuator/health from it; Prometheus metrics
+    # stay on the internal Docker network (scrape or ssh-tunnel to reach them).
+    port: 8081
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+      group:
+        readiness:
+          include: readinessState,db,redis
+  health:
+    redis:
+      enabled: true
+
+hookshield:
+  dispatch:
+    allow-http: false
+    # Optional: restrict subscribers to known hosts, e.g. "hooks.acme.com,.partner.io".
+    allowed-hosts: ${HOOKSHIELD_DISPATCH_ALLOWED_HOSTS:}
+    # Requests must name their target endpoint.
+    default-target: ""
+  dashboard:
+    simulate-enabled: false
+  mock-subscriber:
+    enabled: false
+  admin:
+    proxy-token: ${HOOKSHIELD_ADMIN_PROXY_TOKEN}
+  ai:
+    # Refuse to start without a real OPENAI_API_KEY unless HOOKSHIELD_AI_MOCK_ENABLED=true.
+    require-provider: true
+    mock-enabled: ${HOOKSHIELD_AI_MOCK_ENABLED:false}
+
+logging:
+  level:
+    root: INFO
+    com.hookshield: INFO
+    org.apache.kafka: WARN
+    org.hibernate.SQL: WARN
+  pattern:
+    # One line per event, ISO timestamps, thread + logger; docker json-file + rotation handles storage.
+    console: "%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} %-5level [%thread] %logger{36} - %msg%n"
