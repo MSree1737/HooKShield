@@ -25,7 +25,7 @@ BURST="${5:-1000}"
 [[ "$RATE" =~ ^[0-9]+$ && "$BURST" =~ ^[0-9]+$ ]] || { echo "rate/burst must be integers" >&2; exit 1; }
 
 SECRET="whsec_$(openssl rand -hex 32)"
-COMPOSE=(docker compose -f docker-compose.prod.yml --env-file .env)
+COMPOSE=(docker compose -f docker-compose.prod.yml --env-file "${COMPOSE_ENV_FILE:-.env}")
 
 # psql variables (-v) are quoted by psql (:'var'), so names/secrets cannot inject SQL.
 TENANT_ID=$("${COMPOSE[@]}" exec -T postgres psql -qtA -v ON_ERROR_STOP=1 -U postgres -d hookshield \

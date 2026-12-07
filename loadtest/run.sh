@@ -2,7 +2,7 @@
 # Step through fixed arrival rates; print one summary line per step.
 #   loadtest/run.sh <tenant_id> <secret> "100 250 500" [duration]
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 TENANT="$1"; SECRET="$2"; RATES="$3"; DUR="${4:-60s}"
 CADDY_IP=$(docker inspect hookshield-caddy-1 --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
 mkdir -p loadtest/results

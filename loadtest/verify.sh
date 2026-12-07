@@ -2,13 +2,16 @@
 # End-to-end verification against the running prod-profile stack (+ loadtest/docker-compose.verify.yml).
 # Usage: loadtest/verify.sh <tenant_id> <hmac_secret> <admin_user:admin_pass>
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 TENANT="$1"; SECRET="$2"; ADMIN="$3"
-DC=(docker compose -f docker-compose.prod.yml -f loadtest/docker-compose.verify.yml --env-file .env)
+ENV_FILE="${ENV_FILE:-.env}"
+DC=(docker compose -f docker-compose.prod.yml -f loadtest/docker-compose.verify.yml --env-file "$ENV_FILE")
 CADDY_IP=$(docker inspect hookshield-caddy-1 --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
 send() { docker run --rm --network hookshield_edge -e CADDY_IP="$CADDY_IP" -v "$PWD/loadtest/send.py:/send.py:ro" python:3.12-alpine python /send.py "$@"; }
 sql()  { "${DC[@]}" exec -T postgres psql -U postgres -d hookshield -qtA -c "$1"; }
 sink() { docker run --rm --network hookshield_edge curlimages/curl:8.11.1 -s "$@"; }
+stat() { sink http://sink:9000/stats | grep -oE "\"$1\": [0-9]+" | grep -oE '[0-9]+$'; }
+stat500() { sink http://sink:9000/stats | grep -oE '"500": [0-9]+' | grep -oE '[0-9]+$' || echo 0; }
 pass=0; fail=0
 check() { if [ "$2" = "$3" ]; then echo "  PASS $1 ($2)"; pass=$((pass+1)); else echo "  FAIL $1: got '$2' want '$3'"; fail=$((fail+1)); fi; }
 wait_status() { # delivery_id status timeout_s
@@ -28,8 +31,8 @@ for i in 3 4 5; do send ingest "$TENANT" github "$SECRET" "evt_dup_$RUN" "http:/
 check "all 5 accepted" "$(cat /tmp/d1 /tmp/d2 /tmp/d3 /tmp/d4 /tmp/d5 | awk '$1==202' | wc -l | tr -d ' ')" 5
 sleep 8
 check "one DB row for the event" "$(sql "SELECT count(*) FROM webhook_deliveries WHERE external_event_id='evt_dup_$RUN'")" 1
-check "subscriber received 2 unique deliveries total (valid + dup)" "$(sink http://sink:9000/stats | python3 -c 'import json,sys;print(json.load(sys.stdin)["unique"])')" 2
-check "subscriber saw no duplicate deliveries" "$(sink http://sink:9000/stats | python3 -c 'import json,sys;print(json.load(sys.stdin)["duplicates"])')" 0
+check "subscriber received 2 unique deliveries total (valid + dup)" "$(stat unique)" 2
+check "subscriber saw no duplicate deliveries" "$(stat duplicates)" 0
 
 echo "3. Bad signature"
 read -r st _ < <(send ingest "$TENANT" github "$SECRET" "evt_bad_$RUN" "http://sink:9000/hook" --bad-sig)
@@ -54,7 +57,7 @@ check "reached DEAD_LETTER after restart" "$(sql "SELECT status FROM webhook_del
 check "retry_count" "$(sql "SELECT retry_count FROM webhook_deliveries WHERE id='$fid'")" 3
 for _ in $(seq 1 30); do [ "$(sql "SELECT count(*) FROM dlq_incident_reports WHERE delivery_id='$fid'")" = "1" ] && break; sleep 1; done
 check "AI triage opened 1 incident" "$(sql "SELECT count(*) FROM dlq_incident_reports WHERE delivery_id='$fid'")" 1
-check "subscriber saw 4 attempts (1 + 3 retries)" "$(sink http://sink:9000/stats | python3 -c 'import json,sys;print(json.load(sys.stdin)["by_status"].get("500",0))')" 4
+check "subscriber saw 4 attempts (1 + 3 retries)" "$(stat500)" 4
 echo "  incident: $(sql "SELECT http_status_code||' | '||left(ai_root_cause_analysis,70) FROM dlq_incident_reports WHERE delivery_id='$fid'")"
 
 echo "6. 404 skips retry tiers"
@@ -64,7 +67,7 @@ check "404 -> DEAD_LETTER with 0 retries" "$(sql "SELECT status||'/'||retry_coun
 
 echo "7. Operator replay through the admin API after fixing the subscriber"
 sql "UPDATE webhook_deliveries SET target_endpoint='http://sink:9000/hook' WHERE id='$fid'" >/dev/null
-read -r st body < <(send admin POST /api/v1/dlq/replay "$ADMIN" "{\"deliveryIds\":[\"$fid\"]}")
+read -r st _ < <(send admin POST /api/v1/dlq/replay "$ADMIN" "{\"deliveryIds\":[\"$fid\"]}")
 check "replay API -> 200" "$st" 200
 wait_status "$fid" DISPATCHED 30
 check "replayed delivery dispatched" "$(sql "SELECT status FROM webhook_deliveries WHERE id='$fid'")" DISPATCHED

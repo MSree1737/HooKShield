@@ -24,6 +24,17 @@ Only ports 80/443 are published. Docker-published ports bypass ufw, so the data 
 
 ---
 
+## 0. Try it locally first (one command)
+Requires Docker Desktop (give it at least 6 GB RAM in Settings → Resources). From the repo root:
+```bash
+scripts/local-up.sh      # builds the image from the real Dockerfile, starts the full prod stack + a test
+                         # subscriber, creates a tenant, runs 20 end-to-end checks (~3–6 min first time)
+scripts/local-down.sh    # stop; add --wipe to delete local data
+```
+Then open https://localhost (accept the certificate warning: it's Caddy's local CA) and log in with the
+`admin` password the script prints. Local secrets live in `.env.local` (git-ignored) and are never used
+on the VM. Note: the dashboard's "simulate" feature is disabled in the prod profile, on purpose.
+
 ## 1. First-time setup
 
 ### 1.1 DNS and VM
