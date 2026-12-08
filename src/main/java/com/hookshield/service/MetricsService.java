@@ -17,6 +17,7 @@ public class MetricsService {
     private final MeterRegistry meterRegistry;
     private final Counter deduplicatedCounter;
     private final Timer dispatchLatencyTimer;
+    private final Timer ingestLatencyTimer;
 
     public MetricsService(MeterRegistry meterRegistry) {
         this.meterRegistry = meterRegistry;
@@ -27,6 +28,23 @@ public class MetricsService {
             .description("Outbound HTTP dispatch roundtrip latency to subscriber endpoints")
             .publishPercentiles(0.5, 0.9, 0.95, 0.99)
             .register(meterRegistry);
+        this.ingestLatencyTimer = Timer.builder("webhooks.ingest.latency")
+            .description("Ingress handling time for accepted webhooks, up to the Kafka acknowledgement")
+            .publishPercentiles(0.5, 0.95, 0.99)
+            .register(meterRegistry);
+    }
+
+    /** Time from request start to the broker ack, for webhooks answered 202. */
+    public void recordIngestLatency(long nanos) {
+        ingestLatencyTimer.record(nanos, TimeUnit.NANOSECONDS);
+    }
+
+    /** Measured ingest latency since startup; count 0 means nothing measured yet. */
+    public record LatencySnapshot(long count, double meanMs, double maxMs) {}
+
+    public LatencySnapshot ingestLatency() {
+        return new LatencySnapshot(ingestLatencyTimer.count(),
+            ingestLatencyTimer.mean(TimeUnit.MILLISECONDS), ingestLatencyTimer.max(TimeUnit.MILLISECONDS));
     }
 
     public void incrementIngested(String tenantId, String provider) {

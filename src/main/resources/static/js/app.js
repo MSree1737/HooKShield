@@ -94,66 +94,68 @@ const PRESETS = {
 };
 
 // Stage Inspector Metadata
+// Stage descriptions for the pipeline inspector. Each claim is checked against the code it names;
+// timings are the project's own measurements (loadtest/RESULTS.md), not targets.
 const STAGE_METADATA = {
   1: {
-    tag: "STAGE 1: INGESTION GATEWAY",
+    tag: "STAGE 1: INGRESS",
     tech: "WebhookIngressController.java",
-    title: "High-Throughput Ingestion & Cryptographic Verification",
-    desc: "Terminates inbound HTTP POST webhooks, validates tenant HMAC-SHA256 signatures using constant-time byte comparisons to prevent timing side-channel exploits, and enforces token-bucket rate quotas per tenant.",
-    sla: "< 15ms Fast-Ack",
-    broker: "Redis L1 Secret Cache (<1ms)",
-    sec: "Constant-Time MessageDigest.isEqual",
-    fail: "HTTP 401 Unauthorized / HTTP 429 Surge Rejection"
+    title: "Authenticate, rate-limit, validate",
+    desc: "Looks up the tenant's provider integration (Redis cache, PostgreSQL on a miss), verifies the provider's HMAC signature with a constant-time comparison, then applies the tenant's token-bucket rate limit. Unsigned requests are rejected before they can spend the tenant's quota. The body must be JSON and the delivery target comes from the integration's config.",
+    sla: "17 ms p50 at idle, including the Kafka ack (load test, 2-vCPU sandbox)",
+    broker: "Redis cache of integration config (1 h TTL)",
+    sec: "Constant-time HMAC; Stripe timestamps must be within 300 s",
+    fail: "401 bad signature or inactive integration · 429 rate limit · 400 bad body or target"
   },
   2: {
-    tag: "STAGE 2: INBOUND FAST-ACK BROKER",
-    tech: "KafkaProducerConfig.java (KRaft Mode)",
-    title: "Ultra-Low Latency Kafka Append & Handshake",
-    desc: "Asynchronously writes the raw webhook payload to the 'webhook-inbound-raw' Kafka topic with Zstandard compression and returns HTTP 202 Accepted with delivery ID and latency headers in <15ms.",
-    sla: "Sub-15ms Ingestion Guarantee",
-    broker: "Kafka Topic: webhook-inbound-raw",
-    sec: "Zstandard / acks=all / idempotent=true",
-    fail: "Asynchronous Rejection / Circuit Tripping"
+    tag: "STAGE 2: DURABLE ACK",
+    tech: "WebhookProducerService.java · KafkaConfig.java",
+    title: "202 only after Kafka has the webhook",
+    desc: "Publishes to webhook-inbound-raw and waits for the broker to confirm the write (acks=all, idempotent producer, zstd) before answering 202. A 202 therefore means the webhook is stored, not merely received.",
+    sla: "The broker ack is most of the ingest time",
+    broker: "Kafka topic webhook-inbound-raw",
+    sec: "acks=all · idempotent producer",
+    fail: "503 + Retry-After if Kafka does not confirm within 5 s; the provider retries"
   },
   3: {
-    tag: "STAGE 3: ATOMIC DEDUPLICATION & AUDIT",
-    tech: "InboundConsumer.java & IdempotencyService.java",
-    title: "Distributed Idempotency & Transactional Persistence",
-    desc: "Computes a composite SHA-256 hash of Tenant + Provider + Payload + Event ID. Executes an atomic Redis SET NX EX 86400 lock before persisting to PostgreSQL with status RECEIVED.",
-    sla: "< 1ms Redis Lock Resolution",
-    broker: "Redis Key: idemp:lock:{sha256}",
-    sec: "Exactly-Once Processing Semantics",
-    fail: "Duplicate Suppressed & Offset Committed"
+    tag: "STAGE 3: DEDUPE & LEDGER",
+    tech: "InboundConsumer.java · DeliveryLedgerService.java",
+    title: "One row per event, enforced by the database",
+    desc: "Hashes tenant, provider, payload and the provider's own event id (SHA-256). A UNIQUE constraint on that hash in PostgreSQL decides what is a duplicate, across threads and instances. Redis only caches hashes already processed (24 h) to skip a query; losing Redis costs queries, never a duplicate.",
+    sla: "One insert per webhook (the throughput limit in load tests, ~250/s)",
+    broker: "PostgreSQL webhook_deliveries, UNIQUE(idempotency_hash)",
+    sec: "At-least-once delivery with deduplication (not exactly-once)",
+    fail: "Duplicates are dropped and counted; input is acked only after dispatch is queued"
   },
   4: {
-    tag: "STAGE 4: VIRTUAL THREAD DISPATCH",
-    tech: "DispatchConsumer.java & WebhookDispatcherService.java",
-    title: "Java 21 Loom Concurrency & Host Circuit Breaker",
-    desc: "Consumes from 'webhook-dispatch-queue'. Launches lightweight Java 21 Virtual Threads to perform outbound HTTP calls using Spring RestClient, protected by per-host Resilience4j circuit breakers.",
-    sla: "Non-blocking Carrier Threads",
-    broker: "Kafka Topic: webhook-dispatch-queue",
-    sec: "Resilience4j Per-Host Sliding Window (20 calls, 50%)",
-    fail: "Fast-Fail on CB Open -> Route to Retry Tier"
+    tag: "STAGE 4: DISPATCH",
+    tech: "DispatchConsumer.java · WebhookDispatcherService.java",
+    title: "Deliver, signed, behind a per-host circuit breaker",
+    desc: "Consumes webhook-dispatch-queue and POSTs to the integration's target with RestClient on virtual threads. The target is re-checked against internal addresses at send time, and deliveries are signed (Standard Webhooks headers) when the integration has a signing secret.",
+    sla: "Connect timeout 5 s, read timeout 10 s",
+    broker: "Kafka topic webhook-dispatch-queue",
+    sec: "Circuit breaker per host: 20-call window, opens at 50% failures for 30 s",
+    fail: "5xx, 408, 425, 429 go to a retry tier; other 4xx go straight to the DLQ"
   },
   5: {
-    tag: "STAGE 5: NON-BLOCKING RETRY PIPELINE",
-    tech: "RetryConsumers.java (Multi-Topic Hopping)",
-    title: "Non-Blocking Exponential Backoff Topics",
-    desc: "Failed deliveries hop across dedicated delayed Kafka topics (webhook-retry-1m -> 5m -> 15m) using scheduled virtual thread executors without stalling Kafka consumer poll loops or triggering partition rebalances.",
-    sla: "Zero Consumer Thread Sleep",
-    broker: "Kafka Topics: webhook-retry-1m / 5m / 15m",
-    sec: "Target Epoch Header Scheduling",
-    fail: "Attempt >= 3 Exhaustion -> Escalates to DLQ"
+    tag: "STAGE 5: RETRY TIERS",
+    tech: "RetryConsumers.java",
+    title: "Delayed retries that survive restarts",
+    desc: "Failed deliveries move through webhook-retry-1m, -5m and -15m. Each record carries its due time; when the head record is not due, the tier pauses its partitions (nack with a delay) instead of sleeping, so nothing is lost on restart and no rebalance is triggered.",
+    sla: "Delays 1 min, 5 min, 15 min (hookshield.retry.delays)",
+    broker: "Kafka topics webhook-retry-1m / 5m / 15m",
+    sec: "Due time in the X-Retry-Next-Epoch-Ms header",
+    fail: "After the third retry the delivery goes to the DLQ"
   },
   6: {
-    tag: "STAGE 6: AI DLQ SEMANTIC TRIAGE",
-    tech: "DlqConsumer.java & AiDiagnosticService.java",
-    title: "Spring AI Zero-Shot Reasoning & pgvector Clustering",
-    desc: "Extracts failure signatures from exhausted deliveries. Spring AI generates 1536-dimensional embeddings and clusters errors in PostgreSQL using cosine distance (<=> <= 0.12). Runs zero-shot LLM reasoning for novel errors.",
-    sla: "<=> Cosine Distance <= 0.12 (>=88% Match)",
-    broker: "PostgreSQL pgvector: error_clusters (IVFFlat)",
-    sec: "Automated Cooling Replays for Ephemeral 503s",
-    fail: "Dangerous Payloads Flagged for Manual Review"
+    tag: "STAGE 6: DLQ TRIAGE",
+    tech: "DlqConsumer.java · AiDiagnosticService.java",
+    title: "Group failures so they are handled once",
+    desc: "Describes the failure (status, endpoint, error message with ids masked), embeds it, and joins the nearest cluster within cosine distance 0.12. Otherwise it is diagnosed (by an LLM if one is configured, else by rules) and starts a new cluster. Cluster creation is locked so concurrent failures cannot split a cluster.",
+    sla: "Same cluster if cosine distance <= 0.12",
+    broker: "PostgreSQL error_clusters (pgvector, HNSW index)",
+    sec: "Replay-safe categories auto-replay once after 30 min",
+    fail: "Other categories wait for a manual replay from the Clusters tab"
   }
 };
 
@@ -238,6 +240,7 @@ function initPipelineInspector() {
       renderInspector(stageNum);
     });
   });
+  renderInspector(1);
 }
 
 function renderInspector(stageNum) {
@@ -277,19 +280,43 @@ async function fetchOverview() {
     document.getElementById('stat-retrying').innerText = Number(data.retryingCount).toLocaleString();
     document.getElementById('stat-dlq').innerText = Number(data.deadLetterCount).toLocaleString();
     document.getElementById('stat-clusters').innerText = Number(data.totalClusters).toLocaleString();
-    document.getElementById('stat-sla').innerText = data.slaAdherencePct + '%';
+    document.getElementById('stat-sla').innerText =
+      data.deliverySuccessPct == null ? 'n/a' : data.deliverySuccessPct + '%';
+    const latency = document.getElementById('stat-ingest-latency');
+    if (latency) {
+      latency.innerText = data.avgIngestionLatencyMs == null
+        ? 'No webhooks accepted since start'
+        : `Avg ingest ${data.avgIngestionLatencyMs} ms (${Number(data.ingestSamples).toLocaleString()} since start)`;
+    }
+    STATE.aiMode = { diagnosis: data.diagnosisMode, embedding: data.embeddingMode };
+    const aiPill = document.getElementById('ai-mode-pill');
+    if (aiPill) aiPill.innerText = `${data.diagnosisMode} · ${data.embeddingMode}`;
+    renderHealth(data);
 
     // Update Tab Badges
     const clusterBadge = document.getElementById('badge-cluster-count');
     if (clusterBadge) clusterBadge.innerText = data.totalClusters;
 
-    const healthText = document.getElementById('health-status-text');
-    if (healthText) {
-      healthText.innerText = "All Systems Operational";
-    }
   } catch (err) {
     console.warn("Error fetching overview telemetry:", err);
   }
+}
+
+// Header status, from live checks of each dependency (GET /overview -> systemHealth).
+function renderHealth(data) {
+  const health = data.systemHealth || {};
+  const down = Object.entries(health).filter(([, c]) => !c.up).map(([name]) => name);
+  const text = document.getElementById('health-status-text');
+  const pill = document.getElementById('system-health-pill');
+  if (text) text.innerText = down.length ? `Degraded: ${down.join(', ')}` : 'All systems operational';
+  if (pill) pill.classList.toggle('degraded', down.length > 0);
+  document.querySelectorAll('[data-health]').forEach(badge => {
+    const c = health[badge.dataset.health];
+    if (!c) return;
+    badge.title = c.detail;
+    const dot = badge.querySelector('.engine-indicator');
+    if (dot) dot.classList.toggle('down', !c.up);
+  });
 }
 
 // ============================================================================
@@ -497,11 +524,12 @@ async function executeSimulation() {
     renderSimulationResult(data);
 
     if (data.success) {
-      showToast(`Webhook accepted in ${data.latencyMs}ms! SLA Target Met`, "success");
+      showToast(`Accepted (202) in ${data.roundTripMs} ms`, "success");
+      followDelivery(data.deliveryId);
       fetchOverview();
-      fetchDeliveries();
     } else {
-      showToast(`Simulation error: ${data.message}`, "error");
+      showToast(`Ingest answered ${data.httpStatus || 'error'}: ${data.message}`, "error");
+      if (traceBadge) traceBadge.innerText = data.httpStatus ? `Rejected (${data.httpStatus})` : 'Failed';
     }
   } catch (err) {
     showToast("Network error executing simulation", "error");
@@ -509,87 +537,143 @@ async function executeSimulation() {
   } finally {
     submitBtn.disabled = false;
     submitBtn.innerHTML = `<span class="btn-icon"></span><span>Ingest & Dispatch Webhook</span>`;
-    if (traceBadge) traceBadge.innerText = "Trace Completed";
   }
 }
+
+const INGEST_REJECTIONS = {
+  400: 'The body or target endpoint was rejected (not JSON, too large, or the target failed the SSRF check).',
+  401: 'Signature check failed, or this tenant/provider integration is missing or inactive.',
+  413: 'The body is larger than hookshield.ingest.max-payload-bytes.',
+  429: "This tenant's rate limit is exhausted. Wait a second and retry.",
+  503: 'Kafka did not confirm the write in time; a real provider would retry.'
+};
 
 function renderSimulationResult(data) {
   const resultBox = document.getElementById('simulation-result-box');
   if (!resultBox) return;
 
   if (!data || !data.success) {
+    const status = data && data.httpStatus ? data.httpStatus : null;
     resultBox.innerHTML = `
-      <div class="result-card-badge error">❌ Ingestion Rejected</div>
-      <p style="color: var(--color-danger); font-size: 0.9rem; margin-top: 0.5rem;">${data.message || 'Unknown failure'}</p>
+      <div class="result-card-badge error">${status ? status + ' from POST /ingest' : 'Not sent'}</div>
+      <p class="result-message">${escapeHtml(data && data.message ? data.message : 'Unknown failure')}</p>
+      ${status && INGEST_REJECTIONS[status] ? `<p class="result-hint">${INGEST_REJECTIONS[status]}</p>` : ''}
     `;
     return;
   }
 
-  const isSub15 = data.latencyMs < 15;
-
   resultBox.innerHTML = `
-    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
-      <div class="result-card-badge success">⚡ 202 ACCEPTED (Fast-Ack to Kafka)</div>
-      <div class="stat-subtext" style="font-weight: 700; color: ${isSub15 ? 'var(--color-success)' : 'var(--color-warning)'};">
-        ${isSub15 ? '🎯 SLA TARGET MET (<15ms)' : 'Latency Recorded'}
-      </div>
-    </div>
+    <div class="result-card-badge success">202 Accepted by POST /ingest</div>
 
     <div class="metric-row">
-      <span class="metric-key">Ingestion Latency SLA</span>
-      <span class="metric-val latency-badge">${data.latencyMs} ms</span>
+      <span class="metric-key">Round trip (measured)</span>
+      <span class="metric-val latency-badge">${data.roundTripMs} ms</span>
     </div>
-
     <div class="metric-row">
-      <span class="metric-key">Assigned Delivery ID</span>
+      <span class="metric-key">Ingress handling, incl. Kafka ack</span>
+      <span class="metric-val">${data.ingressMs != null ? data.ingressMs + ' ms' : 'n/a'}</span>
+    </div>
+    <div class="metric-row">
+      <span class="metric-key">Delivery ID</span>
       <span class="metric-val" style="word-break: break-all;">
         ${data.deliveryId}
         <button class="text-copy-btn" onclick="copyText('${data.deliveryId}', 'Delivery ID copied!')" style="margin-left: 0.5rem;">Copy</button>
       </span>
     </div>
-
+    ${data.eventIdHeader ? `
     <div class="metric-row">
-      <span class="metric-key">Auth Header Scheme</span>
-      <span class="metric-val">${data.headerName}</span>
-    </div>
-
+      <span class="metric-key">Event-id header sent</span>
+      <span class="metric-val">${escapeHtml(data.eventIdHeader)}</span>
+    </div>` : ''}
     <div class="metric-row" style="flex-direction: column; align-items: flex-start; gap: 0.25rem;">
       <div style="display: flex; justify-content: space-between; width: 100%;">
-        <span class="metric-key">Computed HMAC-SHA256 Token</span>
-        <button class="text-copy-btn" onclick="copyText('${data.signature}', 'HMAC signature copied!')">Copy Token</button>
+        <span class="metric-key">${escapeHtml(data.headerName)}</span>
+        <button class="text-copy-btn" onclick="copyText('${escapeHtml(data.signature)}', 'Signature copied!')">Copy</button>
       </div>
-      <span class="metric-val" style="font-size: 0.72rem; word-break: break-all; color: var(--accent-secondary);">${data.signature}</span>
+      <span class="metric-val" style="font-size: 0.72rem; word-break: break-all; text-align: left;">${escapeHtml(data.signature)}</span>
     </div>
 
-    <!-- Microsecond Execution Trace Timeline -->
     <div class="trace-timeline">
-      <div class="trace-title">Execution Pipeline Trace</div>
-      <div class="trace-item">
-        <span class="trace-time">T+0.3ms</span>
-        <span class="trace-desc">🔐 Constant-Time HMAC-SHA256 signature verified</span>
+      <div class="trace-title">Live delivery trace</div>
+      <div id="sim-trace">
+        <div class="trace-item">
+          <span class="trace-time">${data.roundTripMs} ms</span>
+          <span class="trace-desc">POST /ingest answered 202: signature valid, rate limit passed, Kafka confirmed the write</span>
+        </div>
+        <div class="trace-item pending" id="sim-trace-waiting">
+          <span class="trace-time">...</span>
+          <span class="trace-desc">Waiting for the inbound consumer to record it</span>
+        </div>
       </div>
-      <div class="trace-item">
-        <span class="trace-time">T+0.8ms</span>
-        <span class="trace-desc">⏱️ Redis token-bucket rate quota validated (Quota OK)</span>
-      </div>
-      <div class="trace-item">
-        <span class="trace-time">T+2.6ms</span>
-        <span class="trace-desc">📨 Kafka record published to <code>webhook-inbound-raw</code></span>
-      </div>
-      <div class="trace-item">
-        <span class="trace-time">T+${data.latencyMs}ms</span>
-        <span class="trace-desc">⚡ HTTP 202 Accepted fast-ack returned to client</span>
-      </div>
-      <div class="trace-item">
-        <span class="trace-time">Async</span>
-        <span class="trace-desc">🔒 Composite SHA-256 hash locked in Redis (SET NX EX 86400)</span>
-      </div>
-      <div class="trace-item">
-        <span class="trace-time">Async</span>
-        <span class="trace-desc">🚀 Java 21 Loom Virtual Thread outbound dispatch initiated</span>
-      </div>
+      <div class="trace-footnote">Times are when this page observed each status (it polls every 0.6 s).</div>
     </div>
   `;
+}
+
+// Follows a just-sent delivery through the real pipeline by polling its status.
+const STATUS_TEXT = {
+  RECEIVED: d => 'Recorded as RECEIVED: passed dedupe, row written, forwarded to dispatch',
+  DISPATCHED: d => `Delivered (DISPATCHED) to ${escapeHtml(d.targetEndpoint)}`,
+  RETRYING: d => `Subscriber failed; queued in retry tier ${d.retryCount} of 3`,
+  DEAD_LETTER: d => 'Dead-lettered: not retryable or retries exhausted; sent to DLQ triage',
+  REPLAYED: d => 'Replayed'
+};
+const FINAL_STATUSES = ['DISPATCHED', 'DEAD_LETTER', 'RETRYING'];
+
+async function followDelivery(deliveryId) {
+  const token = (STATE.traceToken = (STATE.traceToken || 0) + 1);
+  const started = performance.now();
+  const badge = document.getElementById('live-trace-badge');
+  if (badge) badge.innerText = 'Following delivery';
+  let lastStatus = null;
+
+  for (let attempt = 0; attempt < 20; attempt++) {
+    await new Promise(r => setTimeout(r, 600));
+    if (token !== STATE.traceToken) return; // a newer simulation took over
+
+    let delivery = null;
+    try {
+      const res = await fetch(`/api/v1/dashboard/deliveries/${deliveryId}`);
+      if (res.ok) delivery = await res.json();
+    } catch (e) { /* keep polling */ }
+
+    if (delivery && delivery.status !== lastStatus) {
+      lastStatus = delivery.status;
+      appendTraceItem(((performance.now() - started) / 1000).toFixed(1) + ' s',
+        (STATUS_TEXT[delivery.status] || (() => delivery.status))(delivery));
+      if (FINAL_STATUSES.includes(delivery.status)) {
+        removeTraceWaiting();
+        if (delivery.status === 'RETRYING') {
+          appendTraceItem('', 'Stopped following here; the retry tier fires later. See Delivery Stream.');
+        }
+        if (badge) badge.innerText = delivery.status;
+        fetchDeliveries(0, false);
+        fetchOverview();
+        if (delivery.status === 'DEAD_LETTER') setTimeout(fetchClusters, 1500);
+        return;
+      }
+    }
+  }
+  removeTraceWaiting();
+  appendTraceItem('', lastStatus
+    ? `Still ${lastStatus} after 12 s; check Delivery Stream for later changes.`
+    : 'No delivery record after 12 s. If this event id was sent before, it was dropped as a duplicate (by design); otherwise check the app log.');
+  if (badge) badge.innerText = lastStatus || 'No record';
+}
+
+function appendTraceItem(time, text) {
+  const trace = document.getElementById('sim-trace');
+  if (!trace) return;
+  const item = document.createElement('div');
+  item.className = 'trace-item';
+  item.innerHTML = `<span class="trace-time">${time}</span><span class="trace-desc">${text}</span>`;
+  const waiting = document.getElementById('sim-trace-waiting');
+  trace.insertBefore(item, waiting);
+}
+
+function removeTraceWaiting() {
+  const waiting = document.getElementById('sim-trace-waiting');
+  if (waiting) waiting.remove();
 }
 
 // ============================================================================
@@ -813,7 +897,7 @@ function renderClusters(clusters) {
         <div style="font-size: 2.75rem; margin-bottom: 0.75rem;">🎉</div>
         <h3 style="font-size: 1.25rem; font-weight: 700; color: var(--text-strong);">Dead-Letter Queue is Clean!</h3>
         <p style="color: var(--text-muted); font-size: 0.9rem; margin-top: 0.35rem; max-width: 500px; margin-left: auto; margin-right: auto; line-height: 1.5;">
-          No unresolvable failure clusters detected. Spring AI & pgvector semantic clustering will group any future downstream subscriber outages automatically.
+          No dead-lettered failures yet. When a delivery is dead-lettered, it is grouped here with similar failures.
         </p>
       </div>
     `;
@@ -827,13 +911,11 @@ function renderClusters(clusters) {
           <span class="category-tag ${c.failureCategory}">${c.failureCategory}</span>
           <span class="cluster-occurrences">🔥 ${c.totalOccurrences} occurrences</span>
         </div>
-        <h3 class="cluster-name">${c.clusterName}</h3>
-        <div style="font-size: 0.78rem; color: var(--accent-secondary); font-family: var(--font-mono); margin-bottom: 0.75rem;">
-          pgvector Embedding: 1536-dim Unit Vector (&lt;=&gt; Cosine Distance)
-        </div>
+        <h3 class="cluster-name">${escapeHtml(c.clusterName)}</h3>
+        <div class="cluster-meta">Grouped by cosine similarity in pgvector${STATE.aiMode ? ' · ' + escapeHtml(STATE.aiMode.embedding) : ''}</div>
         <div class="cluster-remediation">
-          <strong style="color: var(--text-strong);">AI Recommended Remediation:</strong><br>
-          ${c.recommendedAction}
+          <strong>Recommended remediation</strong>${STATE.aiMode ? ` <span class="cluster-source">(${escapeHtml(STATE.aiMode.diagnosis)})</span>` : ''}<br>
+          ${escapeHtml(c.recommendedAction)}
         </div>
       </div>
       <div class="cluster-footer">

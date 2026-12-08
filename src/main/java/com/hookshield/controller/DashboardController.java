@@ -9,6 +9,8 @@ import com.hookshield.repository.ErrorClusterRepository;
 import com.hookshield.repository.TenantProviderConfigRepository;
 import com.hookshield.repository.TenantRepository;
 import com.hookshield.repository.WebhookDeliveryRepository;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hookshield.config.SpringAiConfig;
 import com.hookshield.service.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -18,6 +20,12 @@ import org.springframework.data.domain.Sort;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
 import java.util.stream.Collectors;
@@ -40,7 +48,15 @@ public class DashboardController {
     private final RateLimitingService rateLimitingService;
     private final WebhookProducerService producerService;
     private final MetricsService metricsService;
+    private final SystemHealthService systemHealthService;
+    private final SpringAiConfig.AiMode aiMode;
+    private final ObjectMapper objectMapper;
     private final boolean simulateEnabled;
+    private final int serverPort;
+
+    private static final HttpClient LOOPBACK = HttpClient.newBuilder()
+        .connectTimeout(Duration.ofSeconds(3))
+        .build();
 
     public DashboardController(WebhookDeliveryRepository deliveryRepository,
                                TenantRepository tenantRepository,
@@ -50,9 +66,18 @@ public class DashboardController {
                                RateLimitingService rateLimitingService,
                                WebhookProducerService producerService,
                                MetricsService metricsService,
+                               SystemHealthService systemHealthService,
+                               SpringAiConfig.AiMode aiMode,
+                               ObjectMapper objectMapper,
                                @org.springframework.beans.factory.annotation.Value(
-                                   "${hookshield.dashboard.simulate-enabled:true}") boolean simulateEnabled) {
+                                   "${hookshield.dashboard.simulate-enabled:true}") boolean simulateEnabled,
+                               @org.springframework.beans.factory.annotation.Value(
+                                   "${local.server.port:${server.port:8080}}") int serverPort) {
         this.simulateEnabled = simulateEnabled;
+        this.serverPort = serverPort;
+        this.systemHealthService = systemHealthService;
+        this.aiMode = aiMode;
+        this.objectMapper = objectMapper;
         this.deliveryRepository = deliveryRepository;
         this.tenantRepository = tenantRepository;
         this.providerConfigRepository = providerConfigRepository;
@@ -75,14 +100,15 @@ public class DashboardController {
         long replayed = deliveryRepository.countByStatus(DeliveryStatus.REPLAYED);
         long clusters = clusterRepository.count();
 
-        double slaAdherence = total > 0 ? ((double) (total - deadLetter) / total) * 100.0 : 100.0;
-        double avgLatency = 8.4; // Average in-memory sub-15ms ingest latency
+        // Of the deliveries that have settled (delivered or given up on), the share delivered.
+        long settled = dispatched + deadLetter;
+        Double deliverySuccessPct = settled > 0 ? Math.round(dispatched * 10000.0 / settled) / 100.0 : null;
 
-        Map<String, String> health = new LinkedHashMap<>();
-        health.put("postgres", "UP (pgvector pg16)");
-        health.put("redis", "UP (Redisson Cluster)");
-        health.put("kafka", "UP (KRaft 3.7.0)");
-        health.put("virtualThreads", "ENABLED (Java 21 Loom)");
+        MetricsService.LatencySnapshot ingest = metricsService.ingestLatency();
+        Double avgIngestMs = ingest.count() > 0 ? Math.round(ingest.meanMs() * 10.0) / 10.0 : null;
+
+        Map<String, SystemHealthService.ComponentHealth> health = systemHealthService.check();
+        boolean allHealthy = health.values().stream().allMatch(SystemHealthService.ComponentHealth::up);
 
         return ResponseEntity.ok(new OverviewStatsResponse(
             total,
@@ -91,9 +117,13 @@ public class DashboardController {
             deadLetter,
             replayed,
             clusters,
-            Math.round(slaAdherence * 100.0) / 100.0,
-            avgLatency,
-            health
+            deliverySuccessPct,
+            avgIngestMs,
+            ingest.count(),
+            allHealthy,
+            health,
+            aiMode.diagnosisLabel(),
+            aiMode.embeddingLabel()
         ));
     }
 
@@ -128,7 +158,20 @@ public class DashboardController {
             deliveries = deliveryRepository.findAllWithTenant(pageRequest);
         }
 
-        Page<DeliverySummaryResponse> responses = deliveries.map(d -> new DeliverySummaryResponse(
+        return ResponseEntity.ok(deliveries.map(DashboardController::toSummary));
+    }
+
+    /** One delivery, so the studio can follow a webhook it just sent through the pipeline. */
+    @GetMapping("/deliveries/{id}")
+    public ResponseEntity<DeliverySummaryResponse> getDelivery(@PathVariable UUID id) {
+        return deliveryRepository.findByIdWithTenant(id)
+            .map(DashboardController::toSummary)
+            .map(ResponseEntity::ok)
+            .orElse(ResponseEntity.notFound().build());
+    }
+
+    private static DeliverySummaryResponse toSummary(WebhookDelivery d) {
+        return new DeliverySummaryResponse(
             d.getId(),
             d.getTenant() != null ? d.getTenant().getId() : null,
             d.getTenant() != null ? d.getTenant().getName() : "Unknown",
@@ -141,9 +184,7 @@ public class DashboardController {
             d.getPayload(),
             d.getCreatedAt(),
             d.getUpdatedAt()
-        ));
-
-        return ResponseEntity.ok(responses);
+        );
     }
 
     /**
@@ -184,92 +225,96 @@ public class DashboardController {
     }
 
     /**
-     * Interactive webhook simulation: dynamically derives HMAC signature and triggers ingestion.
-     */
-    /**
-     * Dev/demo only. It signs with the tenant's real secret, so in prod it would let anyone with
-     * dashboard access forge webhooks. Disabled by hookshield.dashboard.simulate-enabled=false (prod).
+     * Dev/demo only: signs a webhook the way the chosen provider would and POSTs it to this
+     * server's real ingest endpoint, so it goes through exactly what a provider's request goes
+     * through (signature check, rate limit, event-id extraction, routing, Kafka ack). The response
+     * reports what that endpoint actually answered.
+     *
+     * <p>It signs with the tenant's real secret, so in prod it would let anyone with dashboard
+     * access forge webhooks. Disabled by hookshield.dashboard.simulate-enabled=false (prod).
      */
     @PostMapping("/simulate")
     public ResponseEntity<SimulationResponse> simulateWebhook(@RequestBody SimulationRequest request) {
         if (!simulateEnabled) {
             return ResponseEntity.notFound().build();
         }
-        long start = System.nanoTime();
-
+        if (request.tenantId() == null || request.provider() == null || request.provider().isBlank()) {
+            return ResponseEntity.badRequest().body(SimulationResponse.rejected("Choose a tenant and a provider"));
+        }
         Optional<TenantSecretCacheService.CachedProviderConfig> configOpt =
             secretCacheService.getConfig(request.tenantId(), request.provider());
-
         if (configOpt.isEmpty()) {
-            return ResponseEntity.badRequest().body(new SimulationResponse(
-                false,
-                null,
-                0,
-                null,
-                null,
-                "REJECTED",
-                "No active configuration found for specified tenant and provider"
-            ));
+            return ResponseEntity.badRequest().body(SimulationResponse.rejected(
+                "No active configuration found for specified tenant and provider"));
         }
-
         TenantSecretCacheService.CachedProviderConfig config = configOpt.get();
 
+        String provider = request.provider().toUpperCase(Locale.ROOT);
         String payload = request.payload() != null && !request.payload().isBlank()
             ? request.payload()
             : "{\"event\":\"simulation.test\",\"timestamp\":\"" + Instant.now() + "\"}";
 
-        String rawHex = HmacSignatureVerifier.computeHmacSha256Hex(payload, config.hmacSecret());
-        String formattedSignature;
-        if ("STRIPE".equalsIgnoreCase(request.provider())) {
-            formattedSignature = HmacSignatureVerifier.stripeHeader(payload, config.hmacSecret(), Instant.now().getEpochSecond());
-        } else if ("GITHUB".equalsIgnoreCase(request.provider())) {
-            formattedSignature = "sha256=" + rawHex;
-        } else {
-            formattedSignature = rawHex;
-        }
+        // Each provider's own signature format.
+        String signature = switch (provider) {
+            case "STRIPE" -> HmacSignatureVerifier.stripeHeader(payload, config.hmacSecret(), Instant.now().getEpochSecond());
+            case "GITHUB" -> "sha256=" + HmacSignatureVerifier.computeHmacSha256Hex(payload, config.hmacSecret());
+            case "SHOPIFY" -> Base64.getEncoder().encodeToString(HmacSignatureVerifier.computeHmacSha256(payload, config.hmacSecret()));
+            default -> HmacSignatureVerifier.computeHmacSha256Hex(payload, config.hmacSecret());
+        };
+        // Providers that identify the event in a header send a fresh id, as the real provider does.
+        String eventIdHeader = switch (provider) {
+            case "GITHUB" -> "X-GitHub-Delivery";
+            case "SHOPIFY" -> "X-Shopify-Webhook-Id";
+            default -> null;
+        };
 
         String targetEndpoint = request.targetEndpoint() != null && !request.targetEndpoint().isBlank()
             ? request.targetEndpoint()
-            : "http://localhost:8080/api/v1/webhooks/mock-subscriber";
-
+            : "http://localhost:" + serverPort + "/api/v1/webhooks/mock-subscriber";
         if (request.simulateStatusCode() != null && request.simulateStatusCode() != 200) {
             targetEndpoint += (targetEndpoint.contains("?") ? "&" : "?") + "status=" + request.simulateStatusCode();
         }
 
-        UUID deliveryId = UUID.randomUUID();
-        String externalEventId = "sim_" + UUID.randomUUID().toString().substring(0, 8);
+        HttpRequest.Builder http = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + serverPort
+                + "/api/v1/webhooks/ingest/" + request.tenantId() + "/" + provider.toLowerCase(Locale.ROOT)))
+            .timeout(Duration.ofSeconds(10))
+            .header("Content-Type", "application/json")
+            .header(config.headerSignatureKey(), signature)
+            .header("X-HookShield-Target-Endpoint", targetEndpoint)
+            .POST(HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8));
+        if (eventIdHeader != null) {
+            http.header(eventIdHeader, UUID.randomUUID().toString());
+        }
 
-        Map<String, String> headers = new HashMap<>();
-        headers.put("Content-Type", "application/json");
-        headers.put(config.headerSignatureKey(), formattedSignature);
-        headers.put("X-Event-ID", externalEventId);
+        long start = System.nanoTime();
+        HttpResponse<String> response;
+        try {
+            response = LOOPBACK.send(http.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return ResponseEntity.status(503).body(SimulationResponse.rejected("Interrupted"));
+        } catch (Exception e) {
+            log.warn("Simulation could not reach the ingest endpoint: {}", e.getMessage());
+            return ResponseEntity.status(502).body(SimulationResponse.rejected(
+                "Could not reach the ingest endpoint: " + e.getMessage()));
+        }
+        long roundTripMs = (System.nanoTime() - start) / 1_000_000;
 
-        WebhookIngestPayload ingestPayload = new WebhookIngestPayload(
-            deliveryId,
-            request.tenantId(),
-            request.provider().toUpperCase(),
-            externalEventId,
-            payload,
-            targetEndpoint,
-            headers,
-            0,
-            Instant.now()
-        );
-
-        producerService.await(producerService.sendInboundRaw(ingestPayload, false), "simulated ingest");
-        metricsService.incrementIngested(request.tenantId().toString(), request.provider().toUpperCase());
-
-        long latencyMs = (System.nanoTime() - start) / 1_000_000;
+        int status = response.statusCode();
+        UUID deliveryId = response.headers().firstValue("X-HookShield-Delivery-ID").map(UUID::fromString).orElse(null);
+        Long ingressMs = response.headers().firstValue("X-Ingestion-Latency-Ms").map(Long::valueOf).orElse(null);
+        String message;
+        try {
+            var body = objectMapper.readTree(response.body());
+            message = body.hasNonNull("error") ? body.get("error").asText()
+                : body.hasNonNull("message") ? body.get("message").asText() : response.body();
+        } catch (Exception e) {
+            message = response.body();
+        }
 
         return ResponseEntity.ok(new SimulationResponse(
-            true,
-            deliveryId,
-            latencyMs,
-            formattedSignature,
-            config.headerSignatureKey(),
-            "ACCEPTED",
-            "Webhook queued to Kafka inbound-raw within " + latencyMs + "ms"
-        ));
+            status == 202, status, deliveryId, roundTripMs, ingressMs,
+            signature, config.headerSignatureKey(), eventIdHeader, message));
     }
 
     private String maskSecret(String secret) {

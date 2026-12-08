@@ -21,6 +21,9 @@ public interface WebhookDeliveryRepository extends JpaRepository<WebhookDelivery
 
     Optional<WebhookDelivery> findByIdempotencyHash(String idempotencyHash);
 
+    @Query("SELECT d FROM WebhookDelivery d JOIN FETCH d.tenant WHERE d.id = :id")
+    Optional<WebhookDelivery> findByIdWithTenant(@Param("id") UUID id);
+
     @Query(value = "SELECT d FROM WebhookDelivery d JOIN FETCH d.tenant",
            countQuery = "SELECT count(d) FROM WebhookDelivery d")
     Page<WebhookDelivery> findAllWithTenant(Pageable pageable);

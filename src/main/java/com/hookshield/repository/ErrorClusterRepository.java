@@ -29,6 +29,13 @@ public interface ErrorClusterRepository extends JpaRepository<ErrorCluster, UUID
         @Param("maxDistance") double maxDistance
     );
 
+    /**
+     * Transaction-scoped lock serializing cluster creation, so concurrent triages of the same new
+     * failure cannot each create a cluster. Released at commit/rollback. Triage is low-volume.
+     */
+    @Query(value = "SELECT 1 FROM (SELECT pg_advisory_xact_lock(7342019)) AS l", nativeQuery = true)
+    Integer lockClusterCreation();
+
     @Query(value = """
         SELECT * FROM error_clusters
         ORDER BY signature_embedding <=> CAST(:embedding AS vector) ASC

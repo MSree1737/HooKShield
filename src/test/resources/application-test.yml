@@ -6,7 +6,7 @@ spring:
       enabled: true
 
   datasource:
-    url: jdbc:h2:mem:hookshield_test;DB_CLOSE_DELAY=-1;MODE=PostgreSQL
+    url: "jdbc:h2:mem:hookshield_test;DB_CLOSE_DELAY=-1;MODE=PostgreSQL;INIT=CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK FOR 'com.hookshield.support.H2Functions.advisoryXactLock'"
     driver-class-name: org.h2.Driver
     username: sa
     password: ""

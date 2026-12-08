@@ -187,7 +187,9 @@ public class WebhookIngressController {
         }
 
         metricsService.incrementIngested(tenantId.toString(), provider);
-        long latencyMillis = (System.nanoTime() - startTime) / 1_000_000;
+        long elapsedNanos = System.nanoTime() - startTime;
+        metricsService.recordIngestLatency(elapsedNanos);
+        long latencyMillis = elapsedNanos / 1_000_000;
         return ResponseEntity.status(HttpStatus.ACCEPTED)
             .header("X-HookShield-Delivery-ID", deliveryId.toString())
             .header("X-Ingestion-Latency-Ms", String.valueOf(latencyMillis))

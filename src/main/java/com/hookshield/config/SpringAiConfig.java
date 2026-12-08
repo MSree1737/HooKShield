@@ -26,6 +26,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Spring AI configuration for LLM-driven triage and pgvector semantic embeddings.
@@ -37,6 +38,31 @@ public class SpringAiConfig {
 
     private static final Logger log = LoggerFactory.getLogger(SpringAiConfig.class);
     public static final int EMBEDDING_DIMENSION = 1536;
+
+    /** What DLQ triage is really running on, so the dashboard does not call rule-based output "AI". */
+    public record AiMode(boolean llmDiagnosis, boolean modelEmbeddings) {
+        public String diagnosisLabel() {
+            return llmDiagnosis ? "LLM diagnosis" : "Rule-based diagnosis (no LLM configured)";
+        }
+
+        public String embeddingLabel() {
+            return modelEmbeddings ? "OpenAI embeddings" : "Local word-hash embeddings";
+        }
+    }
+
+    @Bean
+    public AiMode aiMode(ObjectProvider<ChatModel> chatModelProvider,
+                         ObjectProvider<OpenAiEmbeddingModel> embeddingModelProvider,
+                         @Value("${hookshield.ai.mock-enabled:false}") boolean mockEnabled,
+                         @Value("${spring.ai.openai.api-key:demo-key-for-local-dev}") String openAiApiKey) {
+        boolean real = !mockEnabled && !isPlaceholderKey(openAiApiKey);
+        return new AiMode(real && chatModelProvider.getIfAvailable() != null,
+            real && embeddingModelProvider.getIfAvailable() != null);
+    }
+
+    static boolean isPlaceholderKey(String key) {
+        return key == null || key.isBlank() || key.startsWith("demo-") || key.startsWith("test-");
+    }
 
     @Bean
     @Primary
@@ -177,32 +203,57 @@ public class SpringAiConfig {
     }
 
     /**
-     * Generates a normalized 1536-dimensional unit vector deterministically from text
-     * using SHA-256 seed hashing.
+     * Local stand-in for a real embedding model (no API key, or mock mode): a feature-hashing
+     * vectorizer. Each lower-cased word and each pair of adjacent words is hashed to one of the
+     * {@code dimensions} slots (with a hashed sign), and the vector is L2-normalised.
+     *
+     * <p>Texts that share most of their words get a high cosine similarity, so the same failure
+     * reported with small differences lands in the same cluster; identical texts give identical
+     * vectors. (Hashing the whole text instead would make any one-character change produce an
+     * unrelated vector, and nothing would ever cluster.) It has no notion of meaning: synonyms
+     * do not match. Real embeddings are used whenever an OpenAI key is configured.
      */
     public static float[] generateDeterministicVector(String text, int dimensions) {
         float[] vector = new float[dimensions];
+        String[] tokens = (text != null ? text : "").toLowerCase(Locale.ROOT).split("[^a-z0-9<>]+");
+        String previous = null;
+        for (String token : tokens) {
+            if (token.isEmpty()) {
+                continue;
+            }
+            addFeature(vector, "w:" + token, 1.0f);
+            if (previous != null) {
+                addFeature(vector, "b:" + previous + " " + token, 1.0f);
+            }
+            previous = token;
+        }
+        double sumSquares = 0.0;
+        for (float v : vector) {
+            sumSquares += v * v;
+        }
+        if (sumSquares == 0.0) {
+            vector[0] = 1.0f; // empty text: a fixed unit vector rather than an all-zero one
+            return vector;
+        }
+        float norm = (float) Math.sqrt(sumSquares);
+        for (int i = 0; i < dimensions; i++) {
+            vector[i] /= norm;
+        }
+        return vector;
+    }
+
+    private static void addFeature(float[] vector, String feature, float weight) {
+        byte[] h = sha256(feature);
+        int index = Math.floorMod(((h[0] & 0xFF) << 24) | ((h[1] & 0xFF) << 16) | ((h[2] & 0xFF) << 8) | (h[3] & 0xFF),
+            vector.length);
+        vector[index] += (h[4] & 1) == 0 ? weight : -weight;
+    }
+
+    private static byte[] sha256(String s) {
         try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] hash = md.digest((text != null ? text : "").getBytes(StandardCharsets.UTF_8));
-            double sumSquares = 0.0;
-
-            for (int i = 0; i < dimensions; i++) {
-                int byteIndex = (i * 7) % hash.length;
-                float val = ((hash[byteIndex] & 0xFF) - 128) / 128.0f;
-                vector[i] = val;
-                sumSquares += val * val;
-            }
-
-            double norm = Math.sqrt(sumSquares);
-            if (norm > 0) {
-                for (int i = 0; i < dimensions; i++) {
-                    vector[i] = (float) (vector[i] / norm);
-                }
-            }
+            return MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8));
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 algorithm missing", e);
         }
-        return vector;
     }
 }

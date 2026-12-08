@@ -14,7 +14,7 @@
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
 
   <!-- Core Stylesheet -->
-  <link rel="stylesheet" href="/css/style.css?v=2">
+  <link rel="stylesheet" href="/css/style.css?v=3">
 </head>
 <body>
 
@@ -33,36 +33,32 @@
       <div>
         <div class="brand-title-wrap">
           <h1 class="brand-title">HookShield</h1>
-          <span class="version-badge">v1.0 LTS</span>
+          <span class="version-badge">v1.0</span>
         </div>
         <div class="brand-tagline">Enterprise Webhook Ingestion & AI DLQ Hub</div>
       </div>
     </div>
 
     <!-- Cluster & Engine Telemetry Ticker -->
-    <div class="engine-metrics-bar">
-      <div class="engine-badge" title="Java 21 Project Loom Virtual Threads Enabled">
-        <span class="engine-indicator active"></span>
-        <span class="engine-name">Loom Threads</span>
+    <div class="engine-metrics-bar" aria-label="Dependency status">
+      <div class="engine-badge" data-health="postgres" title="Checking...">
+        <span class="engine-indicator"></span><span class="engine-name">PostgreSQL</span>
       </div>
-      <div class="engine-badge" title="Apache Kafka 3.7 KRaft Mode Ingestion Broker">
-        <span class="engine-indicator active"></span>
-        <span class="engine-name">Kafka KRaft</span>
+      <div class="engine-badge" data-health="redis" title="Checking...">
+        <span class="engine-indicator"></span><span class="engine-name">Redis</span>
       </div>
-      <div class="engine-badge" title="Redis 7 Redisson Distributed Lock & Token Bucket">
-        <span class="engine-indicator active"></span>
-        <span class="engine-name">Redis 7</span>
+      <div class="engine-badge" data-health="kafka" title="Checking...">
+        <span class="engine-indicator"></span><span class="engine-name">Kafka</span>
       </div>
-      <div class="engine-badge" title="PostgreSQL 16 with pgvector 1536-dim IVFFlat Index">
-        <span class="engine-indicator active-cyan"></span>
-        <span class="engine-name">pgvector 16</span>
+      <div class="engine-badge" data-health="runtime" title="Checking...">
+        <span class="engine-indicator"></span><span class="engine-name">Runtime</span>
       </div>
     </div>
 
     <div class="header-status-bar">
       <div class="system-pill" id="system-health-pill">
         <span class="status-dot"></span>
-        <span id="health-status-text">All Systems Operational</span>
+        <span id="health-status-text">Checking dependencies...</span>
       </div>
 
       <div class="refresh-control">
@@ -107,21 +103,21 @@
       <div class="telemetry-grid">
         <div class="stat-card" id="card-total-deliveries">
           <div class="stat-card-header">
-            <span class="stat-label">Total Ingested</span>
+            <span class="stat-label">Deliveries</span>
             <span class="stat-icon-wrap" style="background: rgba(99, 102, 241, 0.15); color: var(--accent-primary);">📥</span>
           </div>
           <div class="stat-value" id="stat-total-deliveries">0</div>
-          <div class="stat-subtext">Kafka inbound-raw stream</div>
+          <div class="stat-subtext" id="stat-ingest-latency">Measuring ingest latency...</div>
           <div class="stat-glow-bar" style="background: var(--accent-primary);"></div>
         </div>
 
         <div class="stat-card" id="card-dispatched">
           <div class="stat-card-header">
-            <span class="stat-label">Dispatched (200 OK)</span>
+            <span class="stat-label">Delivered (2xx)</span>
             <span class="stat-icon-wrap" style="background: rgba(16, 185, 129, 0.15); color: var(--color-success);">✅</span>
           </div>
           <div class="stat-value" id="stat-dispatched" style="color: var(--color-success);">0</div>
-          <div class="stat-subtext">Loom virtual worker dispatch</div>
+          <div class="stat-subtext">Subscriber answered 2xx</div>
           <div class="stat-glow-bar" style="background: var(--color-success);"></div>
         </div>
 
@@ -131,7 +127,7 @@
             <span class="stat-icon-wrap" style="background: rgba(245, 158, 11, 0.15); color: var(--color-warning);">⏳</span>
           </div>
           <div class="stat-value" id="stat-retrying" style="color: var(--color-warning);">0</div>
-          <div class="stat-subtext">Non-blocking delay (1m-15m)</div>
+          <div class="stat-subtext">Waiting in a 1m / 5m / 15m tier</div>
           <div class="stat-glow-bar" style="background: var(--color-warning);"></div>
         </div>
 
@@ -141,17 +137,17 @@
             <span class="stat-icon-wrap" style="background: rgba(239, 68, 68, 0.15); color: var(--color-danger);">💀</span>
           </div>
           <div class="stat-value" id="stat-dlq" style="color: var(--color-danger);">0</div>
-          <div class="stat-subtext">Triaged & ready for replay</div>
+          <div class="stat-subtext">Grouped for replay</div>
           <div class="stat-glow-bar" style="background: var(--color-danger);"></div>
         </div>
 
         <div class="stat-card sla" id="card-sla">
           <div class="stat-card-header">
-            <span class="stat-label">SLA Adherence</span>
+            <span class="stat-label">Delivery success</span>
             <span class="stat-icon-wrap" style="background: rgba(16, 185, 129, 0.15); color: var(--color-success);">🎯</span>
           </div>
-          <div class="stat-value" id="stat-sla">100%</div>
-          <div class="stat-subtext">Target: &lt;15ms Ingress SLA</div>
+          <div class="stat-value" id="stat-sla">n/a</div>
+          <div class="stat-subtext">Delivered ÷ (delivered + dead-lettered)</div>
           <div class="stat-glow-bar" style="background: var(--color-success);"></div>
         </div>
 
@@ -161,7 +157,7 @@
             <span class="stat-icon-wrap" style="background: rgba(6, 182, 212, 0.15); color: var(--color-cyan);">🧬</span>
           </div>
           <div class="stat-value" id="stat-clusters" style="color: var(--color-cyan);">0</div>
-          <div class="stat-subtext">pgvector &lt;=&gt; cosine match</div>
+          <div class="stat-subtext">Similar failures grouped</div>
           <div class="stat-glow-bar" style="background: var(--color-cyan);"></div>
         </div>
       </div>
@@ -174,11 +170,11 @@
               <span class="pulse-spark">⚡</span> Interactive Distributed Pipeline Topology
             </h2>
             <p style="font-size: 0.85rem; color: var(--text-muted); margin-top: 0.2rem;">
-              Click any stage below to inspect internal mechanics, Kafka topics, latency budgets, and resilience semantics.
+              Click a stage to see what it does, where its data lives, and what happens on failure.
             </p>
           </div>
           <span class="topology-badge">
-            Java 21 Loom | KRaft 3.7 | Redis 7 | pgvector 16
+            Java 21+ · Kafka · Redis · PostgreSQL + pgvector
           </span>
         </div>
 
@@ -187,7 +183,7 @@
             <div class="flow-node-step">STAGE 1</div>
             <div class="flow-node-title">Ingestion Gateway</div>
             <div class="flow-node-desc">HMAC Constant-Time + Token Bucket</div>
-            <div class="flow-node-sla">&lt; 15ms SLA</div>
+            <div class="flow-node-sla">401 / 429 / 400</div>
           </div>
           
           <div class="flow-arrow-wrap">
@@ -199,7 +195,7 @@
             <div class="flow-node-step">STAGE 2</div>
             <div class="flow-node-title">Inbound Fast-Ack</div>
             <div class="flow-node-desc">Kafka <code>webhook-inbound-raw</code></div>
-            <div class="flow-node-sla">Async Handshake</div>
+            <div class="flow-node-sla">acks=all, then 202</div>
           </div>
 
           <div class="flow-arrow-wrap">
@@ -210,8 +206,8 @@
           <div class="flow-node" data-node="3" id="flow-node-3" role="button" tabindex="0">
             <div class="flow-node-step">STAGE 3</div>
             <div class="flow-node-title">Atomic Dedup</div>
-            <div class="flow-node-desc">Redis <code>SET NX EX 86400</code></div>
-            <div class="flow-node-sla">SHA-256 Key</div>
+            <div class="flow-node-desc">UNIQUE hash in PostgreSQL</div>
+            <div class="flow-node-sla">At-least-once</div>
           </div>
 
           <div class="flow-arrow-wrap">
@@ -222,8 +218,8 @@
           <div class="flow-node" data-node="4" id="flow-node-4" role="button" tabindex="0">
             <div class="flow-node-step">STAGE 4</div>
             <div class="flow-node-title">Virtual Dispatch</div>
-            <div class="flow-node-desc">Java 21 Loom + Resilience4j CB</div>
-            <div class="flow-node-sla">Circuit Protected</div>
+            <div class="flow-node-desc">Virtual threads + per-host breaker</div>
+            <div class="flow-node-sla">Signed deliveries</div>
           </div>
 
           <div class="flow-arrow-wrap">
@@ -234,8 +230,8 @@
           <div class="flow-node" data-node="5" id="flow-node-5" role="button" tabindex="0" style="border-color: rgba(245, 158, 11, 0.4);">
             <div class="flow-node-step" style="color: var(--color-warning);">STAGE 5</div>
             <div class="flow-node-title">Multi-Tier Retry</div>
-            <div class="flow-node-desc">1m ➔ 5m ➔ 15m Delayed Topics</div>
-            <div class="flow-node-sla" style="color: var(--color-warning);">Non-Blocking</div>
+            <div class="flow-node-desc">1m ➔ 5m ➔ 15m topics</div>
+            <div class="flow-node-sla" style="color: var(--color-warning);">Survives restarts</div>
           </div>
 
           <div class="flow-arrow-wrap">
@@ -246,8 +242,8 @@
           <div class="flow-node" data-node="6" id="flow-node-6" role="button" tabindex="0" style="border-color: rgba(6, 182, 212, 0.4);">
             <div class="flow-node-step" style="color: var(--color-cyan);">STAGE 6</div>
             <div class="flow-node-title">AI DLQ Triage</div>
-            <div class="flow-node-desc">Spring AI + pgvector Clustering</div>
-            <div class="flow-node-sla" style="color: var(--color-cyan);">1536-dim Unit</div>
+            <div class="flow-node-desc">Embed + pgvector clustering</div>
+            <div class="flow-node-sla" style="color: var(--color-cyan);">Cosine &le; 0.12</div>
           </div>
         </div>
 
@@ -263,19 +259,19 @@
           </p>
           <div class="inspector-grid" id="inspector-grid">
             <div class="inspector-item">
-              <span class="inspector-key">Latency SLA</span>
+              <span class="inspector-key">Timing</span>
               <span class="inspector-val highlight-green" id="inspector-sla">&lt; 15ms Fast-Ack</span>
             </div>
             <div class="inspector-item">
-              <span class="inspector-key">Active Broker / Cache</span>
+              <span class="inspector-key">Data lives in</span>
               <span class="inspector-val font-mono" id="inspector-broker">Redis L1 Secret Cache (&lt;1ms)</span>
             </div>
             <div class="inspector-item">
-              <span class="inspector-key">Security Mechanism</span>
+              <span class="inspector-key">Guarantee</span>
               <span class="inspector-val" id="inspector-sec">Constant-Time MessageDigest.isEqual</span>
             </div>
             <div class="inspector-item">
-              <span class="inspector-key">Failure Policy</span>
+              <span class="inspector-key">On failure</span>
               <span class="inspector-val highlight-orange" id="inspector-fail">HTTP 401 Unauthorized / HTTP 429 Surge Rejection</span>
             </div>
           </div>
@@ -294,10 +290,10 @@
             <div>
               <h2 class="card-title">Interactive Webhook Studio</h2>
               <p class="card-subtitle">
-                Simulate real production webhook events with cryptographic HMAC signatures, rate limit checks, and Virtual Thread execution.
+                Signs a webhook the way the chosen provider would and sends it to this server's real ingest endpoint.
               </p>
             </div>
-            <span class="pill-glow-tag">Live Engine</span>
+            <span class="pill-glow-tag">Real ingest path</span>
           </div>
 
           <!-- Preset Templates -->
@@ -345,11 +341,11 @@
             <div class="form-group">
               <label for="sim-status-code" class="form-label">Mock Subscriber Simulated Response Code:</label>
               <select id="sim-status-code" class="form-select">
-                <option value="200">200 OK — Successful Outbound Dispatch</option>
-                <option value="503">503 Service Unavailable — Triggers Non-Blocking Retry Tier (1m -> 5m -> 15m)</option>
-                <option value="500">500 Internal Server Error — Downstream Bug DLQ Path</option>
-                <option value="401">401 Unauthorized — Expired Token DLQ Path</option>
-                <option value="422">422 Unprocessable Entity — Schema Mismatch DLQ Path</option>
+                <option value="200">200 OK: delivered</option>
+                <option value="503">503 Service Unavailable: retried (1m, 5m, 15m), then DLQ</option>
+                <option value="500">500 Internal Server Error: retried (1m, 5m, 15m), then DLQ</option>
+                <option value="401">401 Unauthorized: not retryable, straight to DLQ</option>
+                <option value="422">422 Unprocessable Entity: not retryable, straight to DLQ</option>
               </select>
             </div>
 
@@ -377,7 +373,7 @@
             <div>
               <h2 class="card-title">Real-Time Ingestion Inspector</h2>
               <p class="card-subtitle">
-                Cryptographic signature calculation, microsecond latency timing, and execution trace.
+                What the ingest endpoint answered, then the delivery's status as it moves through the pipeline.
               </p>
             </div>
             <span class="pill-glow-tag" id="live-trace-badge">Awaiting Ingest</span>
@@ -388,7 +384,7 @@
               <div class="result-empty-icon">📡</div>
               <div style="font-weight: 600; font-size: 1.1rem; color: var(--text-strong);">Awaiting Webhook Ingestion</div>
               <p style="font-size: 0.85rem; margin-top: 0.5rem; max-width: 320px; line-height: 1.6;">
-                Select an event preset on the left and click <strong>Ingest & Dispatch Webhook</strong> to verify HMAC tokens, Redis atomic locks, and Virtual Thread execution.
+                Pick a preset and click <strong>Ingest & Dispatch Webhook</strong>. The result and every status change shown here come from the running pipeline.
               </p>
             </div>
           </div>
@@ -458,12 +454,10 @@
           <div>
             <h2 class="card-title">Spring AI Diagnostic & pgvector Semantic Clusters</h2>
             <p class="card-subtitle">
-              When downstream subscribers exhaust non-blocking retries, Spring AI categorizes failures with zero-shot LLM reasoning, creates 1536-dimensional unit vectors, and clusters errors using PostgreSQL <code>pgvector</code> cosine distance (<code>&lt;=&gt;</code> operator).
+              Dead-lettered deliveries are described by their failure (status, endpoint, error), embedded, and grouped with similar failures by <code>pgvector</code> cosine distance, so one outage is one cluster to replay. The pill shows what triage is running on.
             </p>
           </div>
-          <span class="system-pill" style="border-color: rgba(6, 182, 212, 0.4); color: var(--color-cyan); background: rgba(6, 182, 212, 0.1);">
-            pgvector 1536-dim IVFFlat Active
-          </span>
+          <span class="system-pill" id="ai-mode-pill">Checking triage mode...</span>
         </div>
 
         <!-- Clusters Grid -->
@@ -501,7 +495,7 @@
           <div class="docs-links-row">
             <span class="doc-file-badge">📄 HOOKSHIELD_DOCUMENTATION.md</span>
             <span class="doc-file-badge">📄 ARCHITECTURE.md</span>
-            <span class="doc-file-badge">SLA: Sub-15ms Ingestion Latency</span>
+            <span class="doc-file-badge">Measured: ~250 webhooks/s, 17 ms p50 idle (loadtest/RESULTS.md)</span>
           </div>
         </div>
 
@@ -527,17 +521,17 @@
                 <tr>
                   <td><strong style="color: var(--text-strong);">Ingress Head-of-Line Blocking</strong></td>
                   <td>Traffic spikes exhaust Tomcat OS threads, causing HTTP 504 timeouts and data loss.</td>
-                  <td><span class="tag-solution">Sub-15ms Ingress Fast-Ack</span>: Writes to Kafka <code>webhook-inbound-raw</code> and returns HTTP 202 immediately.</td>
+                  <td><span class="tag-solution">Durable fast-ack</span>: writes to Kafka <code>webhook-inbound-raw</code> and returns 202 as soon as the broker confirms (acks=all).</td>
                 </tr>
                 <tr>
                   <td><strong style="color: var(--text-strong);">Duplicate Delivery & Races</strong></td>
                   <td>Aggressive provider retries result in double billing or corrupted inventory.</td>
-                  <td><span class="tag-solution">Atomic Distributed Idempotency</span>: Redis <code>SET NX EX 86400</code> on composite SHA-256 hashes (&lt;1ms).</td>
+                  <td><span class="tag-solution">Database-enforced dedupe</span>: a UNIQUE constraint on a SHA-256 of tenant, provider, payload and the provider's event id; Redis caches processed hashes.</td>
                 </tr>
                 <tr>
                   <td><strong style="color: var(--text-strong);">Thread-Sleep Retries</strong></td>
                   <td><code>Thread.sleep()</code> inside consumer loops pauses partition polling, triggering Kafka rebalances.</td>
-                  <td><span class="tag-solution">Non-Blocking Topic Hopping</span>: Dedicated delayed topics (1m ➔ 5m ➔ 15m) without thread sleep.</td>
+                  <td><span class="tag-solution">Delayed retry topics</span>: 1m ➔ 5m ➔ 15m tiers that pause partitions until a record is due, instead of sleeping.</td>
                 </tr>
                 <tr>
                   <td><strong style="color: var(--text-strong);">Cascading Outages</strong></td>
@@ -547,7 +541,7 @@
                 <tr>
                   <td><strong style="color: var(--text-strong);">The DLQ Graveyard</strong></td>
                   <td>Thousands of raw JSON errors pile up in unindexed logs; root causes remain unknown.</td>
-                  <td><span class="tag-solution">Spring AI & pgvector Triage</span>: 1536-dim vector embeddings clustered with IVFFlat cosine distance (&lt;=&gt;).</td>
+                  <td><span class="tag-solution">Spring AI & pgvector Triage</span>: failure embeddings grouped by cosine distance (&lt;=&gt;) on an HNSW index.</td>
                 </tr>
               </tbody>
             </table>
@@ -567,32 +561,32 @@
             <div class="lifecycle-step-card">
               <div class="step-num-pill">1</div>
               <h4>Header Auth</h4>
-              <p>Extracts HMAC signature and tenant secret from Redis L1 cache in &lt;0.8ms.</p>
+              <p>Verifies the provider signature with the integration secret (Redis-cached).</p>
             </div>
             <div class="lifecycle-step-card">
               <div class="step-num-pill">2</div>
               <h4>Rate Limiting</h4>
-              <p>Evaluates Redis token-bucket per tenant in &lt;0.5ms; rejects spikes with HTTP 429.</p>
+              <p>Per-tenant Redis token bucket; over-limit requests get 429.</p>
             </div>
             <div class="lifecycle-step-card">
               <div class="step-num-pill">3</div>
               <h4>Kafka Fast-Ack</h4>
-              <p>Produces to <code>webhook-inbound-raw</code> and returns HTTP 202 Accepted (&lt;15ms SLA).</p>
+              <p>Produces to <code>webhook-inbound-raw</code>; 202 once Kafka confirms.</p>
             </div>
             <div class="lifecycle-step-card">
               <div class="step-num-pill">4</div>
               <h4>Atomic Dedup</h4>
-              <p>Redis <code>SET NX</code> locks composite SHA-256 hash. Inserts PostgreSQL audit row.</p>
+              <p>Inserts the audit row; a UNIQUE hash drops duplicates.</p>
             </div>
             <div class="lifecycle-step-card">
               <div class="step-num-pill">5</div>
               <h4>Virtual Dispatch</h4>
-              <p>Dispatches via Java 21 Loom virtual threads with per-host circuit breakers.</p>
+              <p>Delivers on virtual threads, signed, with per-host circuit breakers.</p>
             </div>
             <div class="lifecycle-step-card">
               <div class="step-num-pill">6</div>
               <h4>AI DLQ Triage</h4>
-              <p>If retries exhausted, Spring AI generates embeddings and clusters errors in pgvector.</p>
+              <p>When retries run out, the failure is embedded and clustered in pgvector.</p>
             </div>
           </div>
 
@@ -632,9 +626,9 @@
                 </div>
               </div>
               <p class="comp-desc">
-                Public API endpoint. Performs zero database writes on the critical path. Asynchronously dispatches to Kafka broker and fast-acks HTTP 202 Accepted within 2-10ms.
+                Public endpoint. No database writes on the request path; answers 202 once Kafka confirms the write (17 ms p50 at idle in load tests, mostly the broker ack).
               </p>
-              <div class="comp-detail-badge">SLA: Sub-15ms Ingestion Latency</div>
+              <div class="comp-detail-badge">Guarantee: a 202 means stored</div>
             </div>
 
             <div class="component-card">
@@ -660,7 +654,7 @@
                 </div>
               </div>
               <p class="comp-desc">
-                Powered by Redisson distributed atomic rate limiters running in Redis memory. Smoothly absorbs bursts while protecting internal infrastructure.
+                Redisson rate limiters in Redis, per tenant, with a burst allowance. Only authenticated requests spend the quota.
               </p>
               <div class="comp-detail-badge">Algorithm: Distributed Token Bucket</div>
             </div>
@@ -674,9 +668,9 @@
                 </div>
               </div>
               <p class="comp-desc">
-                Generates composite SHA-256 hashes of Tenant + Provider + Payload + EventID. Acquires Redis <code>SET NX EX 86400</code> lock before database persistence to guarantee exactly-once processing.
+                SHA-256 of tenant, provider, payload and the provider's event id. A UNIQUE constraint in PostgreSQL decides duplicates; Redis caches processed hashes for 24 h to skip a query. Delivery is at-least-once with deduplication.
               </p>
-              <div class="comp-detail-badge">Concurrency: Atomic Distributed Lock</div>
+              <div class="comp-detail-badge">Source of truth: UNIQUE constraint</div>
             </div>
 
             <div class="component-card">
@@ -688,7 +682,7 @@
                 </div>
               </div>
               <p class="comp-desc">
-                Java 21 Project Loom virtual threads power outbound HTTP dispatches. Carrier worker threads are freed during downstream I/O wait times, allowing tens of thousands of concurrent requests.
+                Java 21 Project Loom virtual threads power outbound HTTP dispatches. A slow subscriber holds a cheap virtual thread rather than a pooled platform thread.
               </p>
               <div class="comp-detail-badge">Runtime: Java 21 Project Loom</div>
             </div>
@@ -716,7 +710,7 @@
                 </div>
               </div>
               <p class="comp-desc">
-                Employs dedicated delayed Kafka topics (<code>webhook-retry-1m</code>, <code>5m</code>, <code>15m</code>). Scheduled on virtual thread executors without stalling consumer poll loops or triggering rebalances.
+                Dedicated Kafka topics (<code>webhook-retry-1m</code>, <code>5m</code>, <code>15m</code>). A tier whose next record is not due pauses its partitions and keeps polling, so pending retries survive restarts and no rebalance is triggered.
               </p>
               <div class="comp-detail-badge">Architecture: Multi-Topic Delayed Backoff</div>
             </div>
@@ -730,7 +724,7 @@
                 </div>
               </div>
               <p class="comp-desc">
-                When retries exhaust, generates 1536-dimensional embeddings. Queries PostgreSQL using cosine distance (<code>&lt;=&gt; &lt;= 0.12</code>, &ge;88% similarity) to cluster duplicate errors, and runs zero-shot LLM reasoning for novel failures.
+                When retries exhaust, generates 1536-dimensional embeddings. Queries PostgreSQL using cosine distance (<code>&lt;=&gt; &lt;= 0.12</code>, &ge;88% similarity) to cluster duplicate errors, and diagnoses new failures with an LLM when one is configured (rules otherwise).
               </p>
               <div class="comp-detail-badge">Intelligence: 1536-dim pgvector Cosine Match</div>
             </div>
@@ -753,7 +747,7 @@
           </div>
 
           <p class="docs-p" style="margin-top: 1rem;">
-            With a configured threshold of <strong>0.12</strong>, any error whose signature has <strong>&ge; 88% semantic similarity</strong> automatically groups into an existing incident cluster, instantly eliminating alert fatigue for operations teams.
+            With a configured threshold of <strong>0.12</strong>, any error whose signature has <strong>&ge; 88% semantic similarity</strong> automatically groups into an existing incident cluster, so repeated failures from one outage collapse into one cluster.
           </p>
         </div>
 
@@ -827,6 +821,6 @@
   <div class="toast-container" id="toast-container" aria-live="polite"></div>
 
   <!-- Core Application Script -->
-  <script src="/js/app.js?v=2"></script>
+  <script src="/js/app.js?v=3"></script>
 </body>
 </html>

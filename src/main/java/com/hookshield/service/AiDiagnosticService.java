@@ -1,5 +1,7 @@
 package com.hookshield.service;
 
+import com.hookshield.config.SpringAiConfig;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hookshield.domain.entity.DlqIncidentReport;
 import com.hookshield.domain.entity.ErrorCluster;
@@ -19,9 +21,11 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 /**
  * AI-driven failure triage service utilizing Spring AI (ChatClient & EmbeddingModel)
@@ -40,6 +44,14 @@ public class AiDiagnosticService {
     private final DlqReplayService dlqReplayService;
     private final MetricsService metricsService;
     private final ObjectMapper objectMapper;
+
+    // Null when not wired (plain unit tests): treated as "an LLM is configured".
+    private SpringAiConfig.AiMode aiMode;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setAiMode(SpringAiConfig.AiMode aiMode) {
+        this.aiMode = aiMode;
+    }
 
     @Value("${hookshield.ai.similarity-threshold:0.12}")
     private double similarityThreshold;
@@ -84,7 +96,9 @@ public class AiDiagnosticService {
             return open.get(0);
         }
 
-        String errorSignature = buildErrorSignature(payload.targetEndpoint(), rawErrorMessage, payload.rawPayload());
+        // What failed, not which event failed: the payload differs per event and would keep the
+        // same failure from ever matching its cluster. The LLM diagnosis still sees the payload.
+        String errorSignature = buildErrorSignature(payload.targetEndpoint(), rawErrorMessage, statusCode);
 
         String vectorString = null;
         try {
@@ -96,19 +110,35 @@ public class AiDiagnosticService {
         }
 
         // 1. Search existing semantic clusters in pgvector via cosine distance (<=> operator)
-        Optional<ErrorCluster> matchedCluster = Optional.empty();
-        if (vectorString != null) {
-            try {
-                matchedCluster = clusterRepository.findClosestClusterWithinDistance(vectorString, similarityThreshold);
-            } catch (Exception e) {
-                log.warn("pgvector query failed: {}", e.getMessage());
-            }
-        }
+        Optional<ErrorCluster> matchedCluster = vectorString != null ? findCluster(vectorString) : Optional.empty();
 
         ErrorCluster cluster = null;
         FailureDiagnosis diagnosis;
 
-        if (matchedCluster.isPresent()) {
+        if (matchedCluster.isEmpty() && vectorString != null) {
+            // Diagnose outside the lock (the LLM call is slow), then serialize cluster creation and
+            // look again: two consumers triaging the same new failure must not create two clusters.
+            diagnosis = performLlmDiagnosis(payload, rawErrorMessage, statusCode);
+            clusterRepository.lockClusterCreation();
+            matchedCluster = findCluster(vectorString);
+            if (matchedCluster.isEmpty()) {
+                String clusterName = "Cluster [" + diagnosis.failureCategory() + "] - " +
+                    truncate(rawErrorMessage != null ? rawErrorMessage : "Unknown Error", 80);
+                cluster = clusterRepository.save(new ErrorCluster(
+                    clusterName,
+                    diagnosis.failureCategory(),
+                    vectorString,
+                    diagnosis.recommendedRemediation(),
+                    diagnosis.isSafeToAutoReplay()
+                ));
+                log.info("Created new semantic error cluster '{}' for category {}",
+                    cluster.getClusterName(), cluster.getFailureCategory());
+            }
+        } else {
+            diagnosis = null;
+        }
+
+        if (cluster == null && matchedCluster.isPresent()) {
             cluster = matchedCluster.get();
             cluster.incrementOccurrences();
             clusterRepository.save(cluster);
@@ -122,23 +152,9 @@ public class AiDiagnosticService {
                 "Grouped with cluster: " + cluster.getClusterName(),
                 cluster.getRecommendedAction()
             );
-        } else {
-            // 2. Zero-shot LLM root-cause diagnosis (rule-based fallback inside)
+        } else if (diagnosis == null) {
+            // No embedding (provider down): diagnose, record the incident without a cluster.
             diagnosis = performLlmDiagnosis(payload, rawErrorMessage, statusCode);
-
-            if (vectorString != null) {
-                String clusterName = "Cluster [" + diagnosis.failureCategory() + "] - " +
-                    truncate(rawErrorMessage != null ? rawErrorMessage : "Unknown Error", 80);
-                cluster = clusterRepository.save(new ErrorCluster(
-                    clusterName,
-                    diagnosis.failureCategory(),
-                    vectorString,
-                    diagnosis.recommendedRemediation(),
-                    diagnosis.isSafeToAutoReplay()
-                ));
-                log.info("Created new semantic error cluster '{}' for category {}",
-                    cluster.getClusterName(), cluster.getFailureCategory());
-            }
         }
 
         // 3. Persist incident report
@@ -176,10 +192,25 @@ public class AiDiagnosticService {
         return incident;
     }
 
+    private Optional<ErrorCluster> findCluster(String vectorString) {
+        try {
+            return clusterRepository.findClosestClusterWithinDistance(vectorString, similarityThreshold);
+        } catch (Exception e) {
+            log.warn("pgvector query failed: {}", e.getMessage());
+            return Optional.empty();
+        }
+    }
+
     /**
      * Executes structured ChatClient diagnosis using BeanOutputConverter.
      */
     public FailureDiagnosis performLlmDiagnosis(WebhookIngestPayload payload, String rawErrorMessage, Integer statusCode) {
+        if (aiMode != null && !aiMode.llmDiagnosis()) {
+            // No model configured: the stand-in chat model only keyword-matches the prompt, so go
+            // straight to the rules, which classify by status code first.
+            return ruleBasedDiagnosisFallback(rawErrorMessage, statusCode);
+        }
+
         BeanOutputConverter<FailureDiagnosis> outputConverter =
             new BeanOutputConverter<>(FailureDiagnosis.class, objectMapper);
 
@@ -260,10 +291,45 @@ public class AiDiagnosticService {
         }
     }
 
-    public static String buildErrorSignature(String targetEndpoint, String rawErrorMessage, String payload) {
-        return "Endpoint: " + (targetEndpoint != null ? targetEndpoint : "") + "\n" +
-            "Error: " + (rawErrorMessage != null ? rawErrorMessage : "") + "\n" +
-            "PayloadExcerpt: " + truncate(payload, 300);
+    private static final Pattern UUID_PATTERN =
+        Pattern.compile("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+    private static final Pattern LONG_HEX = Pattern.compile("\\b[0-9a-fA-F]{16,}\\b");
+    private static final Pattern TIMESTAMP = Pattern.compile("\\d{4}-\\d{2}-\\d{2}[T ][0-9:.]+Z?");
+    private static final Pattern LONG_NUMBER = Pattern.compile("\\b\\d{5,}\\b");
+
+    /**
+     * The failure, described so that the same failure always reads the same: status, the
+     * subscriber's host and path (no query string), and the error message with ids, hashes,
+     * timestamps and long numbers masked. The payload is deliberately left out.
+     */
+    public static String buildErrorSignature(String targetEndpoint, String rawErrorMessage, Integer statusCode) {
+        return "HTTP " + (statusCode != null ? statusCode : "none") + "\n" +
+            "Endpoint: " + endpointWithoutQuery(targetEndpoint) + "\n" +
+            "Error: " + normalizeErrorMessage(rawErrorMessage);
+    }
+
+    static String normalizeErrorMessage(String message) {
+        if (message == null) {
+            return "";
+        }
+        String m = UUID_PATTERN.matcher(message).replaceAll("<id>");
+        m = TIMESTAMP.matcher(m).replaceAll("<time>");
+        m = LONG_HEX.matcher(m).replaceAll("<hex>");
+        m = LONG_NUMBER.matcher(m).replaceAll("<n>");
+        return truncate(m.trim(), 300);
+    }
+
+    private static String endpointWithoutQuery(String endpoint) {
+        if (endpoint == null) {
+            return "";
+        }
+        try {
+            URI uri = URI.create(endpoint);
+            return (uri.getHost() != null ? uri.getHost() : "") + (uri.getPath() != null ? uri.getPath() : "");
+        } catch (Exception e) {
+            int q = endpoint.indexOf('?');
+            return q >= 0 ? endpoint.substring(0, q) : endpoint;
+        }
     }
 
     public static String formatVectorAsString(float[] vector) {

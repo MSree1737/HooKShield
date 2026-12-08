@@ -155,6 +155,8 @@ button { font-family: inherit; }
 }
 .engine-indicator { width: 8px; height: 8px; border-radius: 50%; background: #1fa45a; border: 1.5px solid var(--black); }
 .engine-indicator.active-cyan { background: var(--sage); }
+.engine-indicator.down { background: var(--bad); }
+.engine-badge { cursor: help; }
 
 .header-status-bar { display: flex; align-items: center; gap: 1rem; flex-shrink: 0; }
 
@@ -170,6 +172,7 @@ button { font-family: inherit; }
   white-space: nowrap;
 }
 .system-pill.degraded { background: var(--bad) !important; }
+.system-pill.degraded .status-dot { background: var(--black); animation: none; }
 .status-dot {
   width: 10px; height: 10px; border-radius: 50%;
   background: #1fa45a; border: 2px solid var(--black);
@@ -546,6 +549,11 @@ textarea.form-control:focus { background: var(--charcoal); box-shadow: 4px 4px 0
 .trace-time { flex: 0 0 64px; font-family: var(--font-mono); font-size: 0.75rem; font-weight: 700; color: var(--sage); }
 .trace-desc { color: #e6ece9; }
 .trace-desc code { color: var(--black); }
+.trace-item.pending { opacity: 0.75; }
+.trace-item.pending .trace-time::after { content: "…"; animation: pulse-dot 1.2s ease-in-out infinite; display: inline-block; }
+.trace-footnote { margin-top: 0.75rem; font-size: 0.72rem; color: var(--sage); }
+.result-message { margin: 0.75rem 0 0.25rem; font-family: var(--font-mono); font-size: 0.85rem; font-weight: 700; overflow-wrap: anywhere; }
+.result-hint { margin: 0; font-size: 0.85rem; line-height: 1.5; }
 
 /* ---------- Deliveries table ---------- */
 .table-toolbar { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; margin-bottom: 1.5rem; }
@@ -636,6 +644,8 @@ textarea.form-control:focus { background: var(--charcoal); box-shadow: 4px 4px 0
 .category-tag.SCHEMA_MISMATCH, .category-tag.LOGIC_ERROR { background: var(--info); }
 .cluster-occurrences { font-size: 0.8rem; font-weight: 800; }
 .cluster-name { margin-bottom: 0.5rem; font-size: 1.2rem; }
+.cluster-meta { margin-bottom: 0.75rem; font-size: 0.75rem; font-weight: 700; color: #4b5a54; }
+.cluster-source { font-size: 0.75rem; font-weight: 600; color: #4b5a54; }
 .cluster-remediation {
   padding: 0.85rem;
   font-size: 0.85rem; line-height: 1.55;
