@@ -30,6 +30,14 @@ public class TenantProviderConfig {
     @Column(name = "is_active", nullable = false)
     private boolean isActive = true;
 
+    /** Configured delivery target; when set it overrides any target named in the request. */
+    @Column(name = "target_endpoint", length = 500)
+    private String targetEndpoint;
+
+    /** Secret HookShield signs outbound deliveries with; null = unsigned. */
+    @Column(name = "outbound_signing_secret", length = 255)
+    private String outboundSigningSecret;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt = Instant.now();
 
@@ -90,6 +98,22 @@ public class TenantProviderConfig {
 
     public void setActive(boolean active) {
         isActive = active;
+    }
+
+    public String getTargetEndpoint() {
+        return targetEndpoint;
+    }
+
+    public void setTargetEndpoint(String targetEndpoint) {
+        this.targetEndpoint = targetEndpoint;
+    }
+
+    public String getOutboundSigningSecret() {
+        return outboundSigningSecret;
+    }
+
+    public void setOutboundSigningSecret(String outboundSigningSecret) {
+        this.outboundSigningSecret = outboundSigningSecret;
     }
 
     public Instant getCreatedAt() {

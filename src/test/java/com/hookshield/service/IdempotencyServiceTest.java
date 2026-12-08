@@ -45,21 +45,20 @@ class IdempotencyServiceTest {
     }
 
     @Test
-    @DisplayName("Should acquire lock on first occurrence of message hash")
-    void testAcquireLockNewMessage() {
-        when(valueOperations.setIfAbsent(anyString(), eq("PROCESSING"), any(Duration.class))).thenReturn(Boolean.TRUE);
-
-        boolean acquired = idempotencyService.acquireIdempotencyLock("hash_abc_123");
-        assertThat(acquired).isTrue();
+    @DisplayName("Cache hit: a hash marked PROCESSED is reported as already processed")
+    void testKnownProcessed() {
+        when(valueOperations.get("idempotency:hash_abc_123")).thenReturn("PROCESSED");
+        assertThat(idempotencyService.isKnownProcessed("hash_abc_123")).isTrue();
     }
 
     @Test
-    @DisplayName("Should reject lock when message hash already exists (duplicate detected)")
-    void testRejectLockDuplicateMessage() {
-        when(valueOperations.setIfAbsent(anyString(), eq("PROCESSING"), any(Duration.class))).thenReturn(Boolean.FALSE);
+    @DisplayName("Cache miss or Redis error falls through to the authoritative DB check (returns false)")
+    void testUnknownOrRedisDownFallsThrough() {
+        when(valueOperations.get("idempotency:new_hash")).thenReturn(null);
+        assertThat(idempotencyService.isKnownProcessed("new_hash")).isFalse();
 
-        boolean acquired = idempotencyService.acquireIdempotencyLock("hash_abc_123");
-        assertThat(acquired).isFalse();
+        when(valueOperations.get("idempotency:boom")).thenThrow(new RuntimeException("redis down"));
+        assertThat(idempotencyService.isKnownProcessed("boom")).isFalse();
     }
 
     @Test

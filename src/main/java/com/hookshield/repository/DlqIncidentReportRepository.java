@@ -18,8 +18,9 @@ public interface DlqIncidentReportRepository extends JpaRepository<DlqIncidentRe
     @Query("SELECT r FROM DlqIncidentReport r WHERE r.cluster.id = :clusterId")
     Page<DlqIncidentReport> findByClusterId(@Param("clusterId") UUID clusterId, Pageable pageable);
 
-    @Query("SELECT r FROM DlqIncidentReport r WHERE r.delivery.id = :deliveryId")
-    Optional<DlqIncidentReport> findByDeliveryId(@Param("deliveryId") UUID deliveryId);
+    /** A delivery can be dead-lettered again after a replay, so there may be several reports. */
+    @Query("SELECT r FROM DlqIncidentReport r WHERE r.delivery.id = :deliveryId AND r.resolved = false")
+    List<DlqIncidentReport> findUnresolvedByDeliveryId(@Param("deliveryId") UUID deliveryId);
 
     long countByClusterId(UUID clusterId);
 

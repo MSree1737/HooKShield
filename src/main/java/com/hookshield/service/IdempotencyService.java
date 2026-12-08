@@ -13,15 +13,20 @@ import java.util.HexFormat;
 import java.util.UUID;
 
 /**
- * Distributed idempotency engine backed by atomic Redis operations.
- * Guarantees exactly-once processing across horizontally scaled consumers
- * using SHA-256 deduplication hashing with 24-hour sliding TTL.
+ * Deduplication fast path backed by Redis.
+ *
+ * <p>Redis is a cache here, not the source of truth. The unique constraint on
+ * {@code webhook_deliveries.idempotency_hash} decides whether an event is a duplicate
+ * (see {@link DeliveryLedgerService}). Redis only lets the inbound consumer skip a DB
+ * round trip for events it has already fully processed, so a Redis outage or eviction
+ * costs a few extra queries, never a duplicate dispatch.
  */
 @Service
 public class IdempotencyService {
 
     private static final Logger log = LoggerFactory.getLogger(IdempotencyService.class);
     private static final String IDEMPOTENCY_KEY_PREFIX = "idempotency:";
+    private static final String PROCESSED = "PROCESSED";
     private static final Duration TTL_24_HOURS = Duration.ofDays(1);
     private static final HexFormat HEX_FORMAT = HexFormat.of();
 
@@ -32,7 +37,7 @@ public class IdempotencyService {
     }
 
     /**
-     * Computes the deterministic SHA-256 hash over tenantId, provider, and rawPayload (with optional externalEventId).
+     * Deterministic SHA-256 over tenantId, provider, raw payload and external event ID.
      */
     public String computeHash(UUID tenantId, String provider, String rawPayload, String externalEventId) {
         String compositeKey = tenantId.toString() + ":" +
@@ -50,42 +55,31 @@ public class IdempotencyService {
     }
 
     /**
-     * Atomically registers the hash with SET NX EX 86400.
-     *
-     * @param hash SHA-256 hash string
-     * @return true if key was set (new distinct message); false if key already existed (duplicate).
+     * @return true only if Redis positively knows this hash was already forwarded to dispatch.
+     *         Any Redis error returns false, which sends the caller to the authoritative DB check.
      */
-    public boolean acquireIdempotencyLock(String hash) {
-        String redisKey = IDEMPOTENCY_KEY_PREFIX + hash;
+    public boolean isKnownProcessed(String hash) {
         try {
-            Boolean wasSet = stringRedisTemplate.opsForValue().setIfAbsent(redisKey, "PROCESSING", TTL_24_HOURS);
-            return Boolean.TRUE.equals(wasSet);
+            return PROCESSED.equals(stringRedisTemplate.opsForValue().get(IDEMPOTENCY_KEY_PREFIX + hash));
         } catch (Exception e) {
-            log.error("Failed to execute atomic Redis SET NX for hash {}: {}", hash, e.getMessage());
-            // Fall back to true to prevent message drop on transient Redis failure
-            return true;
+            log.warn("Redis dedupe lookup failed for {} ({}); falling back to the database check", hash, e.getMessage());
+            return false;
         }
     }
 
-    /**
-     * Transitions status from "PROCESSING" to "PROCESSED".
-     */
+    /** Records that the event has been persisted and forwarded to the dispatch queue. Best effort. */
     public void markProcessed(String hash) {
-        String redisKey = IDEMPOTENCY_KEY_PREFIX + hash;
         try {
-            stringRedisTemplate.opsForValue().set(redisKey, "PROCESSED", TTL_24_HOURS);
+            stringRedisTemplate.opsForValue().set(IDEMPOTENCY_KEY_PREFIX + hash, PROCESSED, TTL_24_HOURS);
         } catch (Exception e) {
-            log.warn("Failed to update idempotency status to PROCESSED for hash {}: {}", hash, e.getMessage());
+            log.warn("Failed to cache PROCESSED for hash {}: {}", hash, e.getMessage());
         }
     }
 
-    /**
-     * Clears the idempotency lock in case of fatal validation error prior to dispatch queue entry.
-     */
+    /** Clears the cached marker (used by replay so the replayed event is not short-circuited). */
     public void releaseLock(String hash) {
-        String redisKey = IDEMPOTENCY_KEY_PREFIX + hash;
         try {
-            stringRedisTemplate.delete(redisKey);
+            stringRedisTemplate.delete(IDEMPOTENCY_KEY_PREFIX + hash);
         } catch (Exception e) {
             log.warn("Failed to delete idempotency key for hash {}: {}", hash, e.getMessage());
         }

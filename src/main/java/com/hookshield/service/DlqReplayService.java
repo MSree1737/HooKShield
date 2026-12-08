@@ -69,24 +69,8 @@ public class DlqReplayService {
 
         for (WebhookDelivery delivery : targets) {
             try {
-                // 1. Release or reset idempotency lock so re-ingested message can proceed
-                if (delivery.getIdempotencyHash() != null) {
-                    idempotencyService.releaseLock(delivery.getIdempotencyHash());
-                }
-
-                // 2. Update status in database
-                delivery.setStatus(DeliveryStatus.REPLAYED);
-                delivery.setRetryCount(0);
-                deliveryRepository.save(delivery);
-
-                // 3. Resolve associated incident reports
-                Optional<DlqIncidentReport> reportOpt = incidentReportRepository.findByDeliveryId(delivery.getId());
-                reportOpt.ifPresent(report -> {
-                    report.setResolved(true);
-                    incidentReportRepository.save(report);
-                });
-
-                // 4. Construct payload and republish to Kafka
+                // 1. Republish first and wait for the broker. Only a confirmed republish changes
+                //    state, so a Kafka outage never leaves a delivery marked REPLAYED but unsent.
                 WebhookIngestPayload replayPayload = new WebhookIngestPayload(
                     delivery.getId(),
                     delivery.getTenant().getId(),
@@ -98,10 +82,26 @@ public class DlqReplayService {
                     0,
                     Instant.now()
                 );
+                producerService.await(producerService.sendInboundRaw(replayPayload, true),
+                    "replay of " + delivery.getId());
 
-                producerService.sendInboundRaw(replayPayload, true);
+                // 2. Clear the dedupe cache marker (the replay header also bypasses it).
+                if (delivery.getIdempotencyHash() != null) {
+                    idempotencyService.releaseLock(delivery.getIdempotencyHash());
+                }
+
+                // 3. State + resolve open incident reports.
+                delivery.setStatus(DeliveryStatus.REPLAYED);
+                delivery.setRetryCount(0);
+                delivery.setNextAutoReplayAt(null);
+                deliveryRepository.save(delivery);
+                for (DlqIncidentReport report : incidentReportRepository.findUnresolvedByDeliveryId(delivery.getId())) {
+                    report.setResolved(true);
+                    incidentReportRepository.save(report);
+                }
+
                 replayedIds.add(delivery.getId());
-                log.info("Successfully replayed dead-lettered webhook {}", delivery.getId());
+                log.info("Replayed dead-lettered webhook {}", delivery.getId());
             } catch (Exception e) {
                 log.error("Failed to replay webhook {}: {}", delivery.getId(), e.getMessage());
             }

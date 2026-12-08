@@ -21,7 +21,8 @@ import java.util.UUID;
 public class TenantSecretCacheService {
 
     private static final Logger log = LoggerFactory.getLogger(TenantSecretCacheService.class);
-    private static final String CACHE_KEY_PREFIX = "tenant:provider:config:";
+    // v2: entries carry the routing target and outbound signing secret, and inactive configs are never cached.
+    private static final String CACHE_KEY_PREFIX = "tenant:provider:config:v2:";
     private static final Duration CACHE_TTL = Duration.ofHours(1);
 
     private final TenantProviderConfigRepository configRepository;
@@ -34,7 +35,9 @@ public class TenantSecretCacheService {
         String hmacSecret,
         String headerSignatureKey,
         int rateLimitPerSecond,
-        int burstCapacity
+        int burstCapacity,
+        String targetEndpoint,
+        String outboundSigningSecret
     ) {}
 
     public TenantSecretCacheService(TenantProviderConfigRepository configRepository,
@@ -57,8 +60,8 @@ public class TenantSecretCacheService {
             log.warn("Failed to retrieve tenant provider config from Redis cache: {}", e.getMessage());
         }
 
-        // Fallback to PostgreSQL
-        Optional<TenantProviderConfig> dbConfigOpt = configRepository.findByTenantIdAndProviderNameIgnoreCase(tenantId, providerName);
+        // Fallback to PostgreSQL. Only active integrations: a deactivated one must stop accepting webhooks.
+        Optional<TenantProviderConfig> dbConfigOpt = configRepository.findActiveConfig(tenantId, providerName);
         if (dbConfigOpt.isEmpty()) {
             return Optional.empty();
         }
@@ -72,7 +75,9 @@ public class TenantSecretCacheService {
             dbConfig.getHmacSecret(),
             dbConfig.getHeaderSignatureKey(),
             tenant.getRateLimitPerSecond(),
-            tenant.getBurstCapacity()
+            tenant.getBurstCapacity(),
+            blankToNull(dbConfig.getTargetEndpoint()),
+            blankToNull(dbConfig.getOutboundSigningSecret())
         );
 
         try {
@@ -88,5 +93,9 @@ public class TenantSecretCacheService {
     public void invalidateCache(UUID tenantId, String providerName) {
         String cacheKey = CACHE_KEY_PREFIX + tenantId + ":" + providerName.toUpperCase();
         stringRedisTemplate.delete(cacheKey);
+    }
+
+    private static String blankToNull(String s) {
+        return s == null || s.isBlank() ? null : s.trim();
     }
 }

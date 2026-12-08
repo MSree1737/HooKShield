@@ -13,7 +13,7 @@ import java.util.UUID;
 @Repository
 public interface TenantProviderConfigRepository extends JpaRepository<TenantProviderConfig, UUID> {
 
-    @Query("SELECT c FROM TenantProviderConfig c WHERE c.tenant.id = :tenantId AND UPPER(c.providerName) = UPPER(:providerName) AND c.isActive = true")
+    @Query("SELECT c FROM TenantProviderConfig c JOIN FETCH c.tenant WHERE c.tenant.id = :tenantId AND UPPER(c.providerName) = UPPER(:providerName) AND c.isActive = true")
     Optional<TenantProviderConfig> findActiveConfig(@Param("tenantId") UUID tenantId, @Param("providerName") String providerName);
 
     @Query("SELECT c FROM TenantProviderConfig c JOIN FETCH c.tenant WHERE c.tenant.id = :tenantId AND UPPER(c.providerName) = UPPER(:providerName)")

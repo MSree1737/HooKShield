@@ -28,7 +28,6 @@ import java.util.stream.Collectors;
  */
 @RestController
 @RequestMapping("/api/v1/dashboard")
-@CrossOrigin(origins = "*")
 public class DashboardController {
 
     private static final Logger log = LoggerFactory.getLogger(DashboardController.class);
@@ -41,6 +40,7 @@ public class DashboardController {
     private final RateLimitingService rateLimitingService;
     private final WebhookProducerService producerService;
     private final MetricsService metricsService;
+    private final boolean simulateEnabled;
 
     public DashboardController(WebhookDeliveryRepository deliveryRepository,
                                TenantRepository tenantRepository,
@@ -49,7 +49,10 @@ public class DashboardController {
                                TenantSecretCacheService secretCacheService,
                                RateLimitingService rateLimitingService,
                                WebhookProducerService producerService,
-                               MetricsService metricsService) {
+                               MetricsService metricsService,
+                               @org.springframework.beans.factory.annotation.Value(
+                                   "${hookshield.dashboard.simulate-enabled:true}") boolean simulateEnabled) {
+        this.simulateEnabled = simulateEnabled;
         this.deliveryRepository = deliveryRepository;
         this.tenantRepository = tenantRepository;
         this.providerConfigRepository = providerConfigRepository;
@@ -162,7 +165,9 @@ public class DashboardController {
                     c.getProviderName(),
                     c.getHeaderSignatureKey(),
                     maskSecret(c.getHmacSecret()),
-                    c.isActive()
+                    c.isActive(),
+                    c.getTargetEndpoint(),
+                    c.getOutboundSigningSecret() != null && !c.getOutboundSigningSecret().isBlank()
                 )
             ).toList();
 
@@ -181,8 +186,15 @@ public class DashboardController {
     /**
      * Interactive webhook simulation: dynamically derives HMAC signature and triggers ingestion.
      */
+    /**
+     * Dev/demo only. It signs with the tenant's real secret, so in prod it would let anyone with
+     * dashboard access forge webhooks. Disabled by hookshield.dashboard.simulate-enabled=false (prod).
+     */
     @PostMapping("/simulate")
     public ResponseEntity<SimulationResponse> simulateWebhook(@RequestBody SimulationRequest request) {
+        if (!simulateEnabled) {
+            return ResponseEntity.notFound().build();
+        }
         long start = System.nanoTime();
 
         Optional<TenantSecretCacheService.CachedProviderConfig> configOpt =
@@ -209,7 +221,7 @@ public class DashboardController {
         String rawHex = HmacSignatureVerifier.computeHmacSha256Hex(payload, config.hmacSecret());
         String formattedSignature;
         if ("STRIPE".equalsIgnoreCase(request.provider())) {
-            formattedSignature = "t=" + Instant.now().getEpochSecond() + ",v1=" + rawHex;
+            formattedSignature = HmacSignatureVerifier.stripeHeader(payload, config.hmacSecret(), Instant.now().getEpochSecond());
         } else if ("GITHUB".equalsIgnoreCase(request.provider())) {
             formattedSignature = "sha256=" + rawHex;
         } else {
@@ -244,8 +256,7 @@ public class DashboardController {
             Instant.now()
         );
 
-        // Fast-Ack to Kafka
-        producerService.sendInboundRaw(ingestPayload, false);
+        producerService.await(producerService.sendInboundRaw(ingestPayload, false), "simulated ingest");
         metricsService.incrementIngested(request.tenantId().toString(), request.provider().toUpperCase());
 
         long latencyMs = (System.nanoTime() - start) / 1_000_000;

@@ -1,0 +1,13 @@
+target/
+.git/
+.idea/
+.vscode/
+*.iml
+.env
+.env.*
+!.env.example
+*.bundle
+deploy/
+scripts/
+docs/
+loadtest/

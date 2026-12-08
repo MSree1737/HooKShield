@@ -20,7 +20,6 @@ import java.util.UUID;
  */
 @RestController
 @RequestMapping("/api/v1/dlq")
-@CrossOrigin(origins = "*")
 public class DlqManagementController {
 
     private final ErrorClusterRepository clusterRepository;

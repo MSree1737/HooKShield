@@ -341,28 +341,38 @@ function renderTenantPolicies() {
   if (!container) return;
 
   container.innerHTML = STATE.tenants.map(t => `
-    <div class="card-panel" style="margin-bottom: 1.25rem;">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
-        <h3 class="card-title" style="margin: 0;">🏢 ${t.name}</h3>
-        <span class="system-pill">Active Tenant</span>
+    <div class="tenant-card">
+      <div class="tenant-card-head">
+        <h3 class="tenant-name">${escapeHtml(t.name)}</h3>
+        <span class="system-pill"><span class="status-dot"></span>Active tenant</span>
       </div>
-      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 1rem; margin-bottom: 1rem; font-size: 0.85rem;">
-        <div><span style="color: var(--text-muted);">Tenant ID:</span> <div class="mono-cell" style="word-break: break-all;">${t.id}</div></div>
-        <div><span style="color: var(--text-muted);">Rate Limit:</span> <div style="font-weight: 700; color: #fff;">${t.rateLimitPerSecond} req/sec</div></div>
-        <div><span style="color: var(--text-muted);">Burst Capacity:</span> <div style="font-weight: 700; color: #fff;">${t.burstCapacity} burst tokens</div></div>
+      <div class="tenant-facts">
+        <div class="tenant-fact"><span class="tenant-fact-label">Tenant ID</span><span class="mono-cell">${escapeHtml(t.id)}</span></div>
+        <div class="tenant-fact"><span class="tenant-fact-label">Rate limit</span><span class="tenant-fact-value">${t.rateLimitPerSecond} req/s</span></div>
+        <div class="tenant-fact"><span class="tenant-fact-label">Burst capacity</span><span class="tenant-fact-value">${t.burstCapacity} tokens</span></div>
       </div>
-      <h4 style="font-size: 0.82rem; color: var(--text-muted); text-transform: uppercase; margin-bottom: 0.5rem; letter-spacing: 0.05em;">Configured Provider Credentials:</h4>
-      <div style="display: flex; gap: 0.75rem; flex-wrap: wrap;">
+      <h4 class="tenant-section-label">Provider integrations</h4>
+      <div class="provider-grid">
         ${t.providers.map(p => `
-          <div style="background: var(--bg-input); padding: 0.65rem 0.95rem; border-radius: var(--radius-md); border: 1px solid var(--border-subtle); font-size: 0.82rem;">
-            <div style="font-weight: 700; color: #fff; margin-bottom: 0.2rem;">${p.providerName}</div>
-            <div style="color: var(--text-dim);">Signature Header: <span class="mono-cell">${p.headerSignatureKey}</span></div>
-            <div style="color: var(--text-dim);">HMAC Secret: <span class="mono-cell" style="color: var(--accent-secondary);">${p.maskedSecret}</span></div>
+          <div class="provider-card">
+            <div class="provider-card-head">
+              <span class="provider-tag">${escapeHtml(p.providerName)}</span>
+              <span class="signing-chip ${p.outboundSigningEnabled ? 'on' : 'off'}">${p.outboundSigningEnabled ? 'Signed deliveries' : 'Unsigned deliveries'}</span>
+            </div>
+            <dl class="provider-props">
+              <dt>Signature header</dt><dd class="mono-cell">${escapeHtml(p.headerSignatureKey)}</dd>
+              <dt>Inbound secret</dt><dd class="mono-cell">${escapeHtml(p.maskedSecret)}</dd>
+              <dt>Delivers to</dt><dd class="mono-cell">${p.targetEndpoint ? escapeHtml(p.targetEndpoint) : '<span class="muted-note">Default target (not configured)</span>'}</dd>
+            </dl>
           </div>
         `).join('')}
       </div>
     </div>
   `).join('');
+}
+
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 // ============================================================================
@@ -498,7 +508,7 @@ async function executeSimulation() {
     console.error(err);
   } finally {
     submitBtn.disabled = false;
-    submitBtn.innerHTML = `<span class="btn-icon">🚀</span><span>Ingest & Dispatch Webhook</span>`;
+    submitBtn.innerHTML = `<span class="btn-icon"></span><span>Ingest & Dispatch Webhook</span>`;
     if (traceBadge) traceBadge.innerText = "Trace Completed";
   }
 }
@@ -801,7 +811,7 @@ function renderClusters(clusters) {
     grid.innerHTML = `
       <div style="grid-column: 1/-1; text-align: center; padding: 3rem; background: var(--bg-input); border-radius: var(--radius-lg); border: 1px solid var(--border-subtle);">
         <div style="font-size: 2.75rem; margin-bottom: 0.75rem;">🎉</div>
-        <h3 style="font-size: 1.25rem; font-weight: 700; color: #fff;">Dead-Letter Queue is Clean!</h3>
+        <h3 style="font-size: 1.25rem; font-weight: 700; color: var(--text-strong);">Dead-Letter Queue is Clean!</h3>
         <p style="color: var(--text-muted); font-size: 0.9rem; margin-top: 0.35rem; max-width: 500px; margin-left: auto; margin-right: auto; line-height: 1.5;">
           No unresolvable failure clusters detected. Spring AI & pgvector semantic clustering will group any future downstream subscriber outages automatically.
         </p>
@@ -822,7 +832,7 @@ function renderClusters(clusters) {
           pgvector Embedding: 1536-dim Unit Vector (&lt;=&gt; Cosine Distance)
         </div>
         <div class="cluster-remediation">
-          <strong style="color: #fff;">AI Recommended Remediation:</strong><br>
+          <strong style="color: var(--text-strong);">AI Recommended Remediation:</strong><br>
           ${c.recommendedAction}
         </div>
       </div>

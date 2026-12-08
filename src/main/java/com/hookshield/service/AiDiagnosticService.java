@@ -19,11 +19,9 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Optional;
-import java.util.UUID;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 
 /**
  * AI-driven failure triage service utilizing Spring AI (ChatClient & EmbeddingModel)
@@ -42,13 +40,16 @@ public class AiDiagnosticService {
     private final DlqReplayService dlqReplayService;
     private final MetricsService metricsService;
     private final ObjectMapper objectMapper;
-    private final ScheduledExecutorService scheduledExecutor = Executors.newSingleThreadScheduledExecutor();
 
     @Value("${hookshield.ai.similarity-threshold:0.12}")
     private double similarityThreshold;
 
     @Value("${hookshield.ai.auto-replay-cooling-minutes:30}")
     private int autoReplayCoolingMinutes;
+
+    /** Auto-replays per delivery before it stays in the DLQ for a human. Prevents DLQ -> replay loops. */
+    @Value("${hookshield.ai.auto-replay-max-attempts:1}")
+    private int autoReplayMaxAttempts;
 
     public AiDiagnosticService(ChatClient chatClient,
                                 EmbeddingModel embeddingModel,
@@ -76,19 +77,35 @@ public class AiDiagnosticService {
     public DlqIncidentReport triageFailure(WebhookIngestPayload payload, String rawErrorMessage, Integer statusCode) {
         log.info("Starting AI diagnostic triage for failed delivery {}", payload.deliveryId());
 
+        // Idempotent under Kafka redelivery: one open incident per delivery.
+        var open = incidentReportRepository.findUnresolvedByDeliveryId(payload.deliveryId());
+        if (!open.isEmpty()) {
+            log.info("Delivery {} already has an open incident; skipping duplicate triage", payload.deliveryId());
+            return open.get(0);
+        }
+
         String errorSignature = buildErrorSignature(payload.targetEndpoint(), rawErrorMessage, payload.rawPayload());
-        float[] embedding = embeddingModel.embed(errorSignature);
-        String vectorString = formatVectorAsString(embedding);
+
+        String vectorString = null;
+        try {
+            vectorString = formatVectorAsString(embeddingModel.embed(errorSignature));
+        } catch (Exception e) {
+            // Embedding provider down: still record the incident (unclustered) rather than block the DLQ.
+            log.warn("Embedding failed for delivery {} ({}); recording incident without a cluster",
+                payload.deliveryId(), e.getMessage());
+        }
 
         // 1. Search existing semantic clusters in pgvector via cosine distance (<=> operator)
         Optional<ErrorCluster> matchedCluster = Optional.empty();
-        try {
-            matchedCluster = clusterRepository.findClosestClusterWithinDistance(vectorString, similarityThreshold);
-        } catch (Exception e) {
-            log.warn("pgvector query failed (possibly uninitialized index or mock DB): {}", e.getMessage());
+        if (vectorString != null) {
+            try {
+                matchedCluster = clusterRepository.findClosestClusterWithinDistance(vectorString, similarityThreshold);
+            } catch (Exception e) {
+                log.warn("pgvector query failed: {}", e.getMessage());
+            }
         }
 
-        ErrorCluster cluster;
+        ErrorCluster cluster = null;
         FailureDiagnosis diagnosis;
 
         if (matchedCluster.isPresent()) {
@@ -106,25 +123,21 @@ public class AiDiagnosticService {
                 cluster.getRecommendedAction()
             );
         } else {
-            // 2. Perform zero-shot LLM Root Cause Diagnosis with Spring AI
+            // 2. Zero-shot LLM root-cause diagnosis (rule-based fallback inside)
             diagnosis = performLlmDiagnosis(payload, rawErrorMessage, statusCode);
 
-            String clusterName = "Cluster [" + diagnosis.failureCategory() + "] - " +
-                truncate(rawErrorMessage != null ? rawErrorMessage : "Unknown Error", 80);
-
-            cluster = new ErrorCluster(
-                clusterName,
-                diagnosis.failureCategory(),
-                vectorString,
-                diagnosis.recommendedRemediation(),
-                diagnosis.isSafeToAutoReplay()
-            );
-            try {
-                cluster = clusterRepository.save(cluster);
+            if (vectorString != null) {
+                String clusterName = "Cluster [" + diagnosis.failureCategory() + "] - " +
+                    truncate(rawErrorMessage != null ? rawErrorMessage : "Unknown Error", 80);
+                cluster = clusterRepository.save(new ErrorCluster(
+                    clusterName,
+                    diagnosis.failureCategory(),
+                    vectorString,
+                    diagnosis.recommendedRemediation(),
+                    diagnosis.isSafeToAutoReplay()
+                ));
                 log.info("Created new semantic error cluster '{}' for category {}",
                     cluster.getClusterName(), cluster.getFailureCategory());
-            } catch (Exception e) {
-                log.error("Failed to save new error cluster: {}", e.getMessage());
             }
         }
 
@@ -148,9 +161,16 @@ public class AiDiagnosticService {
         // Track observability metric
         metricsService.incrementDlqRouted(diagnosis.failureCategory().name());
 
-        // 4. Automated Replay: if diagnosed as safe (e.g. transient network/503), schedule automated retry
-        if (diagnosis.isSafeToAutoReplay()) {
-            scheduleAutoReplay(payload.deliveryId());
+        // 4. Automated replay: persisted schedule, claimed by AutoReplayScheduler. Capped so a
+        //    permanently failing subscriber cannot loop DLQ -> replay -> DLQ forever.
+        if (diagnosis.isSafeToAutoReplay() && delivery.getAutoReplayCount() < autoReplayMaxAttempts) {
+            delivery.setNextAutoReplayAt(Instant.now().plus(Duration.ofMinutes(autoReplayCoolingMinutes)));
+            deliveryRepository.save(delivery);
+            log.info("Scheduled auto-replay #{} for delivery {} in {} minutes",
+                delivery.getAutoReplayCount() + 1, delivery.getId(), autoReplayCoolingMinutes);
+        } else if (diagnosis.isSafeToAutoReplay()) {
+            log.info("Delivery {} reached the auto-replay cap ({}); leaving it for manual replay",
+                delivery.getId(), autoReplayMaxAttempts);
         }
 
         return incident;
@@ -238,18 +258,6 @@ public class AiDiagnosticService {
                 "Check subscriber server logs and replay once service is restored."
             );
         }
-    }
-
-    private void scheduleAutoReplay(UUID deliveryId) {
-        log.info("Scheduling automated auto-replay for delivery {} in {} minutes", deliveryId, autoReplayCoolingMinutes);
-        scheduledExecutor.schedule(() -> {
-            try {
-                log.info("Executing scheduled cooling auto-replay for delivery {}", deliveryId);
-                dlqReplayService.replayDeliveries(null, null, java.util.List.of(deliveryId));
-            } catch (Exception e) {
-                log.error("Failed scheduled auto-replay for delivery {}: {}", deliveryId, e.getMessage());
-            }
-        }, autoReplayCoolingMinutes, TimeUnit.MINUTES);
     }
 
     public static String buildErrorSignature(String targetEndpoint, String rawErrorMessage, String payload) {

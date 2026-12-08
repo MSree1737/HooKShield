@@ -11,7 +11,11 @@ import org.springframework.kafka.support.SendResult;
 import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * High-throughput Kafka publisher for fast ingestion dispatch and retry management.
@@ -23,8 +27,36 @@ public class WebhookProducerService {
 
     private final KafkaTemplate<String, WebhookIngestPayload> kafkaTemplate;
 
-    public WebhookProducerService(KafkaTemplate<String, WebhookIngestPayload> kafkaTemplate) {
+    private final Duration sendTimeout;
+
+    public WebhookProducerService(KafkaTemplate<String, WebhookIngestPayload> kafkaTemplate,
+                                  @org.springframework.beans.factory.annotation.Value(
+                                      "${hookshield.kafka.send-timeout:5s}") Duration sendTimeout) {
         this.kafkaTemplate = kafkaTemplate;
+        this.sendTimeout = sendTimeout;
+    }
+
+    /** Thrown when the broker did not confirm a send in time. Callers must not ack/202 in that case. */
+    public static class PublishFailedException extends RuntimeException {
+        public PublishFailedException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    /**
+     * Blocks until the broker acknowledges the record (acks=all). A consumer must call this
+     * before acknowledging its input record, otherwise a crash between "ack input" and
+     * "broker stored output" loses the message.
+     */
+    public <T> T await(CompletableFuture<T> future, String what) {
+        try {
+            return future.get(sendTimeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new PublishFailedException("Interrupted while publishing " + what, e);
+        } catch (ExecutionException | TimeoutException e) {
+            throw new PublishFailedException("Kafka did not confirm " + what + " within " + sendTimeout, e);
+        }
     }
 
     /**
@@ -58,7 +90,7 @@ public class WebhookProducerService {
         return kafkaTemplate.send(record).whenComplete((result, ex) -> {
             if (ex != null) {
                 log.error("Failed to publish webhook to topic {}: {}", KafkaConfig.TOPIC_INBOUND_RAW, ex.getMessage());
-            } else {
+            } else if (log.isDebugEnabled() && result != null && result.getRecordMetadata() != null) {
                 log.debug("Published webhook {} to partition {} with offset {}",
                     payload.deliveryId(),
                     result.getRecordMetadata().partition(),

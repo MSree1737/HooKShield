@@ -7,13 +7,13 @@
 [![Redis](https://img.shields.io/badge/Redis-7%20Redisson-red.svg)](https://redis.io/)
 [![Spring AI](https://img.shields.io/badge/Spring%20AI-1.0.0--M6-green.svg)](https://spring.io/projects/spring-ai)
 
-**HookShield** is a distributed, high-throughput, multi-tenant webhook ingestion and dead-letter queue (DLQ) triage hub engineered for ultra-low latency (`<15ms` ingress SLA) under massive traffic spikes (10,000+ RPS).
+**HookShield** is a distributed, high-throughput, multi-tenant webhook ingestion and dead-letter queue (DLQ) triage hub designed for low-latency ingress under traffic spikes. Measured numbers (and how far they are from the original `<15ms` / 10,000+ RPS design goals) are in [`loadtest/RESULTS.md`](loadtest/RESULTS.md).
 
 It features:
-- **Sub-15ms Ingestion Fast-Ack**: Cryptographic HMAC-SHA256 signature verification with Redis token bucket rate limiting.
-- **Distributed Deduplication Engine**: Atomic Redis `SET NX EX 86400` with SHA-256 payload hashing guaranteeing exactly-once processing.
+- **Durable Fast-Ack**: HMAC-SHA256 verification (Stripe `t=`/`v1=` with replay tolerance, GitHub, Shopify), then per-tenant Redis rate limiting; `202` is returned only after Kafka confirms the write.
+- **Deduplication**: SHA-256 event hash enforced by a PostgreSQL UNIQUE constraint (Redis is only a fast-path cache). Delivery is at-least-once; under normal operation each event is dispatched once, and subscribers can dedupe on `X-HookShield-Delivery-ID`.
 - **Virtual Thread Dispatcher**: Project Loom lightweight virtual threads powering outbound `RestClient` calls.
-- **Resilience4j Circuit Breaker & Non-Blocking Multi-Tier Retries**: Diverts failures across `retry-1m` -> `retry-5m` -> `retry-15m` without blocking Kafka consumer threads.
+- **Resilience4j Circuit Breaker & Durable Multi-Tier Retries**: `retry-1m` -> `retry-5m` -> `retry-15m` -> DLQ; waiting records stay in Kafka (partition pause), so retries survive restarts. Non-retryable 4xx go straight to the DLQ.
 - **Intelligent DLQ Triage with Spring AI & `pgvector`**: 1536-dimensional semantic cosine similarity clustering (`<=>`) combined with structured LLM failure root-cause diagnoses (`FailureDiagnosis`).
 - **Selective & Bulk Replay Engine**: Replay webhooks by error cluster, tenant, or individual delivery IDs with audit tracking.
 
@@ -95,6 +95,10 @@ flowchart TD
 
 ---
 
+## Production deployment
+
+Single-VM Docker Compose deployment (Caddy HTTPS, CI/CD with rollback, backups): see [`DEPLOY.md`](DEPLOY.md).
+
 ## Quickstart & Local Setup
 
 ### 1. Prerequisites
@@ -137,9 +141,10 @@ mvn spring-boot:run
 - **URL**: `POST /api/v1/webhooks/ingest/{tenantId}/{provider}`
 - **Headers**:
   - `Stripe-Signature` (or `X-Hub-Signature-256`, `X-Shopify-Hmac-Sha256`)
-  - `X-Event-ID`: Unique event identifier from provider
+  - Event ID (deduplication key) is read where each provider puts it: Stripe's body `id` (`evt_...`), `X-GitHub-Delivery`, `X-Shopify-Webhook-Id`; otherwise `X-Event-ID`, `webhook-id` or `svix-id`. With none, it is derived from the body, so identical retries are still deduplicated.
   - `Content-Type`: `application/json`
-- **Query Parameter** (optional): `targetEndpoint=https://client.domain/webhook`
+- **Routing**: deliveries go to the integration's `tenant_provider_configs.target_endpoint`. A `targetEndpoint` query parameter or `X-HookShield-Target-Endpoint` header is honoured only when no target is configured and `hookshield.ingest.allow-request-target` is on (dev only; provider signatures don't cover the URL, so a replayed request could redirect it).
+- **Outbound signing**: when the integration has an `outbound_signing_secret` (`whsec_<base64>`), each delivery carries [Standard Webhooks](https://www.standardwebhooks.com/) headers `webhook-id` (the delivery ID, stable across retries), `webhook-timestamp` and `webhook-signature`, verifiable with the `standardwebhooks` or `svix` libraries.
 - **Response**: HTTP `202 Accepted`
   - Response Header: `X-HookShield-Delivery-ID: <UUID>`
   - Response Header: `X-Ingestion-Latency-Ms: <duration>`

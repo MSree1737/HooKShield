@@ -1,0 +1,257 @@
+# HookShield production stack for ONE VM (sized for 4 vCPU / 8 GB).
+#
+#   docker compose -f docker-compose.prod.yml --env-file .env up -d
+#
+# Only Caddy publishes ports (80/443). Postgres, Redis and Kafka publish nothing: Docker-published
+# ports bypass ufw, so the data services sit on an `internal` network with no route to the
+# internet at all. The app joins both networks (it needs outbound HTTPS for subscribers/OpenAI).
+
+name: hookshield
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+networks:
+  edge:            # caddy <-> app, and app egress
+  backend:         # app <-> data services; no internet
+    internal: true
+
+volumes:
+  prometheus_data:
+  grafana_data:
+  pgdata:
+  redisdata:
+  kafkadata:
+  caddy_data:      # TLS certificates + ACME account: keep across deploys
+  caddy_config:
+
+services:
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    networks: [backend]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?set POSTGRES_SUPERUSER_PASSWORD in .env}
+      POSTGRES_DB: postgres
+      HOOKSHIELD_DB_PASSWORD: ${HOOKSHIELD_DB_PASSWORD:?set HOOKSHIELD_DB_PASSWORD in .env}
+    command:
+      - postgres
+      - -c
+      - max_connections=60
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - effective_cache_size=1GB
+      - -c
+      - work_mem=8MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - wal_compression=on
+      - -c
+      - log_min_duration_statement=500
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Runs once on an empty volume: creates the non-superuser app role + db + vector extension.
+      - ./deploy/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d hookshield"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    shm_size: 256mb
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+    logging: *logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks: [backend]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    # Password via env (sh -c) so it does not appear in `docker inspect` command args.
+    command:
+      - sh
+      - -c
+      - >
+        exec redis-server
+        --requirepass "$$REDIS_PASSWORD"
+        --appendonly yes --appendfsync everysec
+        --maxmemory 384mb --maxmemory-policy noeviction
+        --save 900 1 --save 300 100
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+    logging: *logging
+
+  kafka:
+    image: apache/kafka:3.7.0
+    restart: unless-stopped
+    networks: [backend]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:-4L622nShTUiBENbYWuzCoA}
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # Topics are created explicitly by kafka-init with partitions + retention.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_HEAP_OPTS: "-Xms768m -Xmx768m"
+    volumes:
+      - kafkadata:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 15s
+      retries: 12
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 1536m
+    logging: *logging
+
+  # One-shot: create every topic with explicit partitions and retention. Idempotent.
+  kafka-init:
+    image: apache/kafka:3.7.0
+    networks: [backend]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ./deploy/kafka/create-topics.sh:/create-topics.sh:ro
+    entrypoint: ["/bin/bash", "/create-topics.sh"]
+    restart: "no"
+    logging: *logging
+
+  app:
+    image: ${HOOKSHIELD_IMAGE:-ghcr.io/msree1737/hookshield:latest}
+    build: .
+    restart: unless-stopped
+    networks: [backend, edge]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/hookshield
+      SPRING_DATASOURCE_USERNAME: hookshield
+      SPRING_DATASOURCE_PASSWORD: ${HOOKSHIELD_DB_PASSWORD}
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: "6379"
+      SPRING_DATA_REDIS_PASSWORD: ${REDIS_PASSWORD}
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-demo-key-not-set}
+      HOOKSHIELD_AI_MOCK_ENABLED: ${HOOKSHIELD_AI_MOCK_ENABLED:-false}
+      HOOKSHIELD_ADMIN_PROXY_TOKEN: ${HOOKSHIELD_ADMIN_PROXY_TOKEN:?set HOOKSHIELD_ADMIN_PROXY_TOKEN in .env}
+      HOOKSHIELD_DISPATCH_ALLOWED_HOSTS: ${HOOKSHIELD_DISPATCH_ALLOWED_HOSTS:-}
+      HOOKSHIELD_KAFKA_CONSUMER_CONCURRENCY: ${HOOKSHIELD_KAFKA_CONSUMER_CONCURRENCY:-6}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-20}
+    # Must exceed spring.lifecycle.timeout-per-shutdown-phase (30s) so graceful shutdown completes.
+    stop_grace_period: 45s
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+    logging: *logging
+
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    networks: [edge]
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      HOOKSHIELD_DOMAIN: ${HOOKSHIELD_DOMAIN:?set HOOKSHIELD_DOMAIN in .env}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env (Let's Encrypt account email)}
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH:?set ADMIN_PASSWORD_HASH in .env (caddy hash-password)}
+      HOOKSHIELD_ADMIN_PROXY_TOKEN: ${HOOKSHIELD_ADMIN_PROXY_TOKEN}
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+    logging: *logging
+
+  # ---- Optional monitoring (docker compose --profile monitoring up -d) ----------------------
+  # Bound to 127.0.0.1 only: reach it with an SSH tunnel, e.g.
+  #   ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 deploy@<vm>
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    profiles: [monitoring]
+    restart: unless-stopped
+    networks: [backend, edge]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+      - --storage.tsdb.retention.size=2GB
+    volumes:
+      - ./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+    logging: *logging
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    networks: [edge]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./deploy/monitoring/grafana/datasource.yml:/etc/grafana/provisioning/datasources/datasource.yml:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    deploy:
+      resources:
+        limits:
+          memory: 192m
+    logging: *logging

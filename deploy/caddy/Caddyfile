@@ -1,0 +1,59 @@
+# HookShield edge: automatic HTTPS (Let's Encrypt) for {$HOOKSHIELD_DOMAIN}.
+#
+# Public surface, by design:
+#   POST /api/v1/webhooks/ingest/*  -> app:8080   (authenticated by HMAC in the app)
+#   GET  /actuator/health           -> app:8081   (status only, no details)
+# Everything else (dashboard UI, /api/v1/dashboard, /api/v1/dlq) requires basic auth, and Caddy
+# then adds the shared admin token the app checks as a second lock.
+{
+	email {$ACME_EMAIL}
+}
+
+{$HOOKSHIELD_DOMAIN} {
+	encode zstd gzip
+
+	# Never trust a client-supplied admin token.
+	request_header -X-HookShield-Admin-Token
+
+	request_body {
+		max_size 1MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		-Server
+	}
+
+	handle /actuator/health {
+		reverse_proxy app:8081
+	}
+
+	handle /api/v1/webhooks/ingest/* {
+		reverse_proxy app:8080
+	}
+
+	# No other actuator or webhook paths are public (mock subscriber, metrics...).
+	handle /actuator/* {
+		respond 404
+	}
+	handle /api/v1/webhooks/* {
+		respond 404
+	}
+
+	handle {
+		basic_auth {
+			{$ADMIN_USER} {$ADMIN_PASSWORD_HASH}
+		}
+		reverse_proxy app:8080 {
+			header_up X-HookShield-Admin-Token {$HOOKSHIELD_ADMIN_PROXY_TOKEN}
+		}
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}

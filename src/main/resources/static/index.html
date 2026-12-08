@@ -6,13 +6,15 @@
   <meta name="description" content="HookShield - Enterprise Multi-Tenant Webhook Ingestion, Exactly-Once Semantics, Distributed Idempotency, Non-Blocking Retries, and Spring AI pgvector DLQ Semantic Error Clustering Hub.">
   <title>HookShield | Distributed Webhook Ingestion & DLQ Hub</title>
 
-  <!-- Google Fonts: Outfit (Display), Inter (Body), JetBrains Mono (Code/Metrics) -->
+  <!-- Fonts: Cabinet Grotesk (display) + Satoshi (body) from Fontshare, JetBrains Mono (code) -->
+  <link rel="preconnect" href="https://api.fontshare.com" crossorigin>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Outfit:wght@500;600;700;800;900&display=swap" rel="stylesheet">
+  <link href="https://api.fontshare.com/v2/css?f[]=cabinet-grotesk@500,700,800&f[]=satoshi@400,500,700,900&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
 
   <!-- Core Stylesheet -->
-  <link rel="stylesheet" href="/css/style.css">
+  <link rel="stylesheet" href="/css/style.css?v=2">
 </head>
 <body>
 
@@ -290,7 +292,7 @@
         <div class="card-panel">
           <div class="panel-header-row">
             <div>
-              <h2 class="card-title">🚀 Interactive Webhook Studio</h2>
+              <h2 class="card-title">Interactive Webhook Studio</h2>
               <p class="card-subtitle">
                 Simulate real production webhook events with cryptographic HMAC signatures, rate limit checks, and Virtual Thread execution.
               </p>
@@ -373,7 +375,7 @@
         <div class="card-panel">
           <div class="panel-header-row">
             <div>
-              <h2 class="card-title">⚡ Real-Time Ingestion Inspector</h2>
+              <h2 class="card-title">Real-Time Ingestion Inspector</h2>
               <p class="card-subtitle">
                 Cryptographic signature calculation, microsecond latency timing, and execution trace.
               </p>
@@ -384,7 +386,7 @@
           <div id="simulation-result-box" class="simulation-result-box">
             <div class="result-empty">
               <div class="result-empty-icon">📡</div>
-              <div style="font-weight: 600; font-size: 1.1rem; color: #fff;">Awaiting Webhook Ingestion</div>
+              <div style="font-weight: 600; font-size: 1.1rem; color: var(--text-strong);">Awaiting Webhook Ingestion</div>
               <p style="font-size: 0.85rem; margin-top: 0.5rem; max-width: 320px; line-height: 1.6;">
                 Select an event preset on the left and click <strong>Ingest & Dispatch Webhook</strong> to verify HMAC tokens, Redis atomic locks, and Virtual Thread execution.
               </p>
@@ -454,7 +456,7 @@
       <div class="card-panel">
         <div class="panel-header-row">
           <div>
-            <h2 class="card-title">🧠 Spring AI Diagnostic & pgvector Semantic Clusters</h2>
+            <h2 class="card-title">Spring AI Diagnostic & pgvector Semantic Clusters</h2>
             <p class="card-subtitle">
               When downstream subscribers exhaust non-blocking retries, Spring AI categorizes failures with zero-shot LLM reasoning, creates 1536-dimensional unit vectors, and clusters errors using PostgreSQL <code>pgvector</code> cosine distance (<code>&lt;=&gt;</code> operator).
             </p>
@@ -474,7 +476,7 @@
       <div class="card-panel">
         <div class="panel-header-row">
           <div>
-            <h2 class="card-title">🏢 Tenant Security & Rate Limiting Configurations</h2>
+            <h2 class="card-title">Tenant Security & Rate Limiting Configurations</h2>
             <p class="card-subtitle">
               Configured token-bucket quotas, burst allowances, and registered HMAC provider secrets.
             </p>
@@ -523,27 +525,27 @@
               </thead>
               <tbody>
                 <tr>
-                  <td><strong style="color: #fff;">Ingress Head-of-Line Blocking</strong></td>
+                  <td><strong style="color: var(--text-strong);">Ingress Head-of-Line Blocking</strong></td>
                   <td>Traffic spikes exhaust Tomcat OS threads, causing HTTP 504 timeouts and data loss.</td>
                   <td><span class="tag-solution">Sub-15ms Ingress Fast-Ack</span>: Writes to Kafka <code>webhook-inbound-raw</code> and returns HTTP 202 immediately.</td>
                 </tr>
                 <tr>
-                  <td><strong style="color: #fff;">Duplicate Delivery & Races</strong></td>
+                  <td><strong style="color: var(--text-strong);">Duplicate Delivery & Races</strong></td>
                   <td>Aggressive provider retries result in double billing or corrupted inventory.</td>
                   <td><span class="tag-solution">Atomic Distributed Idempotency</span>: Redis <code>SET NX EX 86400</code> on composite SHA-256 hashes (&lt;1ms).</td>
                 </tr>
                 <tr>
-                  <td><strong style="color: #fff;">Thread-Sleep Retries</strong></td>
+                  <td><strong style="color: var(--text-strong);">Thread-Sleep Retries</strong></td>
                   <td><code>Thread.sleep()</code> inside consumer loops pauses partition polling, triggering Kafka rebalances.</td>
                   <td><span class="tag-solution">Non-Blocking Topic Hopping</span>: Dedicated delayed topics (1m ➔ 5m ➔ 15m) without thread sleep.</td>
                 </tr>
                 <tr>
-                  <td><strong style="color: #fff;">Cascading Outages</strong></td>
+                  <td><strong style="color: var(--text-strong);">Cascading Outages</strong></td>
                   <td>Hammering a degraded subscriber worsens their outage.</td>
                   <td><span class="tag-solution">Per-Host Resilience4j Circuit Breakers</span>: Trips open upon 50% failure rate; fast-fails directly to retry topics.</td>
                 </tr>
                 <tr>
-                  <td><strong style="color: #fff;">The DLQ Graveyard</strong></td>
+                  <td><strong style="color: var(--text-strong);">The DLQ Graveyard</strong></td>
                   <td>Thousands of raw JSON errors pile up in unindexed logs; root causes remain unknown.</td>
                   <td><span class="tag-solution">Spring AI & pgvector Triage</span>: 1536-dim vector embeddings clustered with IVFFlat cosine distance (&lt;=&gt;).</td>
                 </tr>
@@ -595,7 +597,7 @@
           </div>
 
           <div style="margin-top: 1.5rem; background: var(--bg-input); border-radius: var(--radius-md); padding: 1.25rem; border: 1px solid var(--border-subtle);">
-            <div style="font-weight: 600; color: #fff; margin-bottom: 0.5rem;">Delivery State Machine:</div>
+            <div style="font-weight: 600; color: var(--text-strong); margin-bottom: 0.5rem;">Delivery State Machine:</div>
             <div class="state-machine-flow">
               <span class="status-tag RECEIVED">RECEIVED</span>
               <span class="state-arrow">➔</span>
@@ -742,11 +744,12 @@
             <span class="doc-sec-num">04</span> Mathematical Model: pgvector Cosine Distance
           </h3>
           <p class="docs-p">
-            In PostgreSQL <code>pgvector</code>, the cosine distance between two 1536-dimensional embedding vectors $u$ and $v$ is computed natively via the <code>&lt;=&gt;</code> operator:
+            In PostgreSQL <code>pgvector</code>, the cosine distance between two 1536-dimensional embedding vectors <em>u</em> and <em>v</em> is computed natively via the <code>&lt;=&gt;</code> operator:
           </p>
 
           <div class="math-formula-box">
-            $$\text{dist}(u, v) = 1 - \frac{u \cdot v}{\|u\|_2 \|v\|_2} = 1 - \frac{\sum_{i=1}^{1536} u_i v_i}{\sqrt{\sum_{i=1}^{1536} u_i^2} \sqrt{\sum_{i=1}^{1536} v_i^2}}$$
+            dist(u, v) = 1 &minus; (u &middot; v) / (&Vert;u&Vert;<sub>2</sub> &middot; &Vert;v&Vert;<sub>2</sub>)
+            &nbsp;=&nbsp; 1 &minus; &Sigma;<sub>i=1..1536</sub> u<sub>i</sub>v<sub>i</sub> / ( &radic;&Sigma; u<sub>i</sub><sup>2</sup> &middot; &radic;&Sigma; v<sub>i</sub><sup>2</sup> )
           </div>
 
           <p class="docs-p" style="margin-top: 1rem;">
@@ -778,11 +781,11 @@
           </div>
           <div>
             <span class="drawer-meta-label">Provider:</span>
-            <div id="drawer-provider" style="font-weight: 600; color: #fff;"></div>
+            <div id="drawer-provider" style="font-weight: 600; color: var(--text-strong);"></div>
           </div>
           <div>
             <span class="drawer-meta-label">Tenant:</span>
-            <div id="drawer-tenant" style="color: #fff;"></div>
+            <div id="drawer-tenant" style="color: var(--text-strong);"></div>
           </div>
           <div>
             <span class="drawer-meta-label">Retry Attempts:</span>
@@ -813,7 +816,7 @@
 
         <div style="margin-top: 1.5rem; padding-top: 1.25rem; border-top: 1px solid var(--border-subtle); display: flex; gap: 0.75rem;">
           <button type="button" class="btn-primary" id="btn-drawer-replay" style="width: 100%;">
-            <span>🔁 Replay Webhook Delivery</span>
+            <span>Replay webhook delivery</span>
           </button>
         </div>
       </div>
@@ -824,6 +827,6 @@
   <div class="toast-container" id="toast-container" aria-live="polite"></div>
 
   <!-- Core Application Script -->
-  <script src="/js/app.js"></script>
+  <script src="/js/app.js?v=2"></script>
 </body>
 </html>

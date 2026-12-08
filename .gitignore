@@ -48,3 +48,14 @@ buildNumber.properties
 # OS files
 .DS_Store
 Thumbs.db
+
+# Secrets / local artifacts
+.env
+.env.*
+!.env.example
+*.bundle
+backups/
+loadtest/results/
+
+# Written by deploy/scripts/deploy.sh at deploy time (rollback state)
+.deployed-image

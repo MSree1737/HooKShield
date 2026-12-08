@@ -42,9 +42,17 @@ public class SpringAiConfig {
     @Primary
     public ChatClient chatClient(ObjectProvider<ChatModel> chatModelProvider,
                                  @Value("${hookshield.ai.mock-enabled:false}") boolean mockEnabled,
+                                 @Value("${hookshield.ai.require-provider:false}") boolean requireProvider,
                                  @Value("${spring.ai.openai.api-key:demo-key-for-local-dev}") String openAiApiKey) {
         boolean isPlaceholderKey = openAiApiKey == null || openAiApiKey.isBlank()
             || openAiApiKey.startsWith("demo-") || openAiApiKey.startsWith("test-");
+
+        // Prod must choose explicitly: a real key, or HOOKSHIELD_AI_MOCK_ENABLED=true for
+        // rule-based triage. It must never fall back to the mock silently because a key is missing.
+        if (requireProvider && !mockEnabled && isPlaceholderKey) {
+            throw new IllegalStateException("OPENAI_API_KEY is not set. Set a real key, or set "
+                + "HOOKSHIELD_AI_MOCK_ENABLED=true to run with rule-based (non-LLM) triage.");
+        }
 
         if (!mockEnabled && !isPlaceholderKey) {
             ChatModel chatModel = chatModelProvider.getIfAvailable();
@@ -74,43 +82,11 @@ public class SpringAiConfig {
 
         OpenAiEmbeddingModel openAiModel = openAiEmbeddingModelProvider.getIfAvailable();
         if (openAiModel != null) {
-            log.info("Configuring production resilient Spring AI EmbeddingModel with automatic deterministic fallback");
-            return new EmbeddingModel() {
-                @Override
-                public EmbeddingResponse call(EmbeddingRequest request) {
-                    try {
-                        return openAiModel.call(request);
-                    } catch (Exception e) {
-                        log.warn("OpenAI Embedding call failed ({}). Delegating to deterministic fallback.", e.getMessage());
-                        return fallbackModel.call(request);
-                    }
-                }
-
-                @Override
-                public float[] embed(Document document) {
-                    try {
-                        return openAiModel.embed(document);
-                    } catch (Exception e) {
-                        log.warn("OpenAI Document embedding failed ({}). Delegating to deterministic fallback.", e.getMessage());
-                        return fallbackModel.embed(document);
-                    }
-                }
-
-                @Override
-                public float[] embed(String text) {
-                    try {
-                        return openAiModel.embed(text);
-                    } catch (Exception e) {
-                        log.warn("OpenAI Text embedding failed ({}). Delegating to deterministic fallback.", e.getMessage());
-                        return fallbackModel.embed(text);
-                    }
-                }
-
-                @Override
-                public int dimensions() {
-                    return EMBEDDING_DIMENSION;
-                }
-            };
+            // No fallback here on purpose: mixing hash-based vectors into a space of real
+            // embeddings corrupts cosine clustering. A failed call throws; AiDiagnosticService
+            // then records the incident without a cluster.
+            log.info("Configuring OpenAI EmbeddingModel for semantic clustering");
+            return openAiModel;
         }
 
         log.info("Configuring 1536-dimensional deterministic vector embedding model as missing bean fallback");

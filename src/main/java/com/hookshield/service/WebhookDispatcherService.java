@@ -10,6 +10,7 @@ import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.micrometer.core.instrument.Timer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
@@ -22,9 +23,10 @@ import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.RestClient;
 
 import java.net.URI;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Dispatcher executing outbound HTTP calls to subscriber endpoints using Spring RestClient
@@ -35,25 +37,41 @@ public class WebhookDispatcherService {
 
     private static final Logger log = LoggerFactory.getLogger(WebhookDispatcherService.class);
 
-    private final RestClient.Builder restClientBuilder;
+    private final RestClient restClient;
     private final CircuitBreakerRegistry circuitBreakerRegistry;
     private final WebhookProducerService producerService;
     private final WebhookDeliveryRepository deliveryRepository;
     private final MetricsService metricsService;
+    private final OutboundTargetValidator targetValidator;
+    private final TenantSecretCacheService providerConfigs;
     private final TransactionTemplate transactionTemplate;
-    private final ConcurrentHashMap<String, RestClient> restClients = new ConcurrentHashMap<>();
+    private final List<Duration> retryDelays;
 
-    public WebhookDispatcherService(RestClient.Builder restClientBuilder,
+    private static final String[] RETRY_TOPICS = {
+        KafkaConfig.TOPIC_RETRY_1M, KafkaConfig.TOPIC_RETRY_5M, KafkaConfig.TOPIC_RETRY_15M
+    };
+
+    public WebhookDispatcherService(RestClient subscriberRestClient,
                                     CircuitBreakerRegistry circuitBreakerRegistry,
                                     WebhookProducerService producerService,
                                     WebhookDeliveryRepository deliveryRepository,
                                     MetricsService metricsService,
-                                    PlatformTransactionManager transactionManager) {
-        this.restClientBuilder = restClientBuilder;
+                                    OutboundTargetValidator targetValidator,
+                                    TenantSecretCacheService providerConfigs,
+                                    PlatformTransactionManager transactionManager,
+                                    @Value("${hookshield.retry.delays:1m,5m,15m}") List<Duration> retryDelays) {
+        if (retryDelays.size() != RETRY_TOPICS.length) {
+            throw new IllegalArgumentException("hookshield.retry.delays must have exactly "
+                + RETRY_TOPICS.length + " entries (one per retry tier), got " + retryDelays);
+        }
+        this.retryDelays = List.copyOf(retryDelays);
+        this.restClient = subscriberRestClient;
         this.circuitBreakerRegistry = circuitBreakerRegistry;
         this.producerService = producerService;
         this.deliveryRepository = deliveryRepository;
         this.metricsService = metricsService;
+        this.targetValidator = targetValidator;
+        this.providerConfigs = providerConfigs;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
     }
 
@@ -61,7 +79,24 @@ public class WebhookDispatcherService {
      * Dispatches the webhook payload to the subscriber endpoint with circuit breaker evaluation.
      */
     public void dispatch(WebhookIngestPayload payload) {
+        // Kafka is at-least-once: a redelivered record whose dispatch already succeeded is skipped,
+        // so a crash/rebalance after delivery does not send the webhook to the subscriber twice.
+        if (deliveryRepository.findStatusById(payload.deliveryId())
+                .map(DeliveryStatus.DISPATCHED::equals).orElse(false)) {
+            log.debug("Delivery {} already DISPATCHED; skipping redelivered record", payload.deliveryId());
+            return;
+        }
+
         String targetEndpoint = payload.targetEndpoint();
+
+        // Re-check at send time: DNS may now point the host at an internal address.
+        var targetProblem = targetValidator.check(targetEndpoint);
+        if (targetProblem.isPresent()) {
+            log.warn("Blocked dispatch of {}: {}", payload.deliveryId(), targetProblem.get());
+            handleDispatchFailure(payload, "Blocked target endpoint: " + targetProblem.get(), 400);
+            return;
+        }
+
         String host = extractHost(targetEndpoint);
         CircuitBreaker circuitBreaker = circuitBreakerRegistry.circuitBreaker(host);
 
@@ -74,37 +109,49 @@ public class WebhookDispatcherService {
             return;
         }
 
+        // Looked up outside the circuit breaker: a config/DB failure is ours, not the subscriber's,
+        // and propagates so the record is redelivered.
+        String signingSecret = providerConfigs.getConfig(payload.tenantId(), payload.provider())
+            .map(TenantSecretCacheService.CachedProviderConfig::outboundSigningSecret)
+            .orElse(null);
+
         Timer.Sample timerSample = metricsService.startDispatchTimer();
-        RestClient restClient = getOrCreateRestClient(targetEndpoint);
 
         try {
-            circuitBreaker.executeRunnable(() -> executeOutboundCall(restClient, targetEndpoint, payload));
-            metricsService.stopDispatchTimer(timerSample);
-
-            // Successfully delivered
-            markDeliverySuccess(payload);
+            circuitBreaker.executeRunnable(() -> executeOutboundCall(restClient, targetEndpoint, payload, signingSecret));
         } catch (CallNotPermittedException e) {
             metricsService.stopDispatchTimer(timerSample);
             log.warn("Call not permitted by circuit breaker for host {}: {}", host, e.getMessage());
             handleDispatchFailure(payload, "Circuit breaker tripped open: " + e.getMessage(), 503);
+            return;
         } catch (HttpServerErrorException e) {
             metricsService.stopDispatchTimer(timerSample);
             log.warn("Downstream subscriber {} returned server error {}: {}",
                 targetEndpoint, e.getStatusCode(), e.getMessage());
             handleDispatchFailure(payload, e.getMessage(), e.getStatusCode().value());
+            return;
         } catch (HttpClientErrorException e) {
             metricsService.stopDispatchTimer(timerSample);
             log.warn("Downstream subscriber {} returned client error {}: {}",
                 targetEndpoint, e.getStatusCode(), e.getMessage());
             handleDispatchFailure(payload, e.getMessage(), e.getStatusCode().value());
+            return;
         } catch (Exception e) {
             metricsService.stopDispatchTimer(timerSample);
-            log.error("Downstream outbound dispatch failed for delivery {}: {}", payload.deliveryId(), e.getMessage());
+            log.warn("Outbound dispatch failed for delivery {}: {} ({})", payload.deliveryId(), e.getMessage(), e.getClass().getName());
             handleDispatchFailure(payload, e.getMessage(), 500);
+            return;
         }
+
+        // Delivered. Kept outside the try so a DB error here is not mistaken for a subscriber failure;
+        // it propagates and the record is redelivered (subscribers dedupe on X-HookShield-Delivery-ID).
+        metricsService.stopDispatchTimer(timerSample);
+        markDeliverySuccess(payload);
     }
 
-    private void executeOutboundCall(RestClient restClient, String endpoint, WebhookIngestPayload payload) {
+    private void executeOutboundCall(RestClient restClient, String endpoint, WebhookIngestPayload payload,
+                                     String signingSecret) {
+        String body = payload.rawPayload() != null ? payload.rawPayload() : "{}";
         restClient.post()
             .uri(endpoint)
             .contentType(MediaType.APPLICATION_JSON)
@@ -118,9 +165,18 @@ public class WebhookDispatcherService {
                         }
                     }
                 }
-                httpHeaders.add("X-HookShield-Delivery-ID", payload.deliveryId().toString());
+                String deliveryId = payload.deliveryId().toString();
+                httpHeaders.set("X-HookShield-Delivery-ID", deliveryId);
+                if (signingSecret != null) {
+                    // Signed per attempt: the timestamp is this attempt's, the id is stable across retries.
+                    long timestamp = Instant.now().getEpochSecond();
+                    httpHeaders.set(OutboundSigner.HEADER_ID, deliveryId);
+                    httpHeaders.set(OutboundSigner.HEADER_TIMESTAMP, String.valueOf(timestamp));
+                    httpHeaders.set(OutboundSigner.HEADER_SIGNATURE,
+                        OutboundSigner.sign(signingSecret, deliveryId, timestamp, body));
+                }
             })
-            .body(payload.rawPayload() != null ? payload.rawPayload() : "{}")
+            .body(body)
             .retrieve()
             .toBodilessEntity();
     }
@@ -133,53 +189,46 @@ public class WebhookDispatcherService {
     }
 
     /**
-     * Non-blocking multi-tier retry routing:
-     * Attempt 0 -> webhook-retry-1m (1 min delay)
-     * Attempt 1 -> webhook-retry-5m (5 min delay)
-     * Attempt 2 -> webhook-retry-15m (15 min delay)
-     * Attempt >= 3 -> webhook-dead-letter-queue (DLQ)
+     * 4xx responses that will not change on retry (bad request, auth, not found, gone,
+     * unprocessable...) skip the retry tiers. 408 Request Timeout, 425 Too Early and
+     * 429 Too Many Requests are transient and are retried.
+     */
+    static boolean isRetryable(int statusCode) {
+        if (statusCode >= 400 && statusCode < 500) {
+            return statusCode == 408 || statusCode == 425 || statusCode == 429;
+        }
+        return true;
+    }
+
+    /**
+     * Non-blocking multi-tier retry routing (delays from hookshield.retry.delays, default 1m,5m,15m):
+     * Attempt 0 -> webhook-retry-1m, 1 -> webhook-retry-5m, 2 -> webhook-retry-15m, >= 3 -> DLQ.
+     * Each send is confirmed by the broker before returning, so the caller can safely ack its input.
      */
     public void handleDispatchFailure(WebhookIngestPayload payload, String errorMessage, int statusCode) {
         int currentAttempt = payload.retryCount();
-        long now = Instant.now().toEpochMilli();
 
-        if (currentAttempt == 0) {
-            int nextAttempt = 1;
+        if (currentAttempt < RETRY_TOPICS.length && isRetryable(statusCode)) {
+            int nextAttempt = currentAttempt + 1;
+            String topic = RETRY_TOPICS[currentAttempt];
+            long nextScheduled = Instant.now().toEpochMilli() + retryDelays.get(currentAttempt).toMillis();
             transactionTemplate.executeWithoutResult(status ->
                 deliveryRepository.updateStatusAndRetryCount(payload.deliveryId(), DeliveryStatus.RETRYING, nextAttempt)
             );
-            long nextScheduled = now + 60_000L; // +1m
-            producerService.sendRetry(KafkaConfig.TOPIC_RETRY_1M, payload.withRetryCount(nextAttempt), nextScheduled);
-            log.info("Routed delivery {} to retry-1m (attempt 1)", payload.deliveryId());
-        } else if (currentAttempt == 1) {
-            int nextAttempt = 2;
-            transactionTemplate.executeWithoutResult(status ->
-                deliveryRepository.updateStatusAndRetryCount(payload.deliveryId(), DeliveryStatus.RETRYING, nextAttempt)
-            );
-            long nextScheduled = now + 300_000L; // +5m
-            producerService.sendRetry(KafkaConfig.TOPIC_RETRY_5M, payload.withRetryCount(nextAttempt), nextScheduled);
-            log.info("Routed delivery {} to retry-5m (attempt 2)", payload.deliveryId());
-        } else if (currentAttempt == 2) {
-            int nextAttempt = 3;
-            transactionTemplate.executeWithoutResult(status ->
-                deliveryRepository.updateStatusAndRetryCount(payload.deliveryId(), DeliveryStatus.RETRYING, nextAttempt)
-            );
-            long nextScheduled = now + 900_000L; // +15m
-            producerService.sendRetry(KafkaConfig.TOPIC_RETRY_15M, payload.withRetryCount(nextAttempt), nextScheduled);
-            log.info("Routed delivery {} to retry-15m (attempt 3)", payload.deliveryId());
+            producerService.await(
+                producerService.sendRetry(topic, payload.withRetryCount(nextAttempt), nextScheduled),
+                "retry of " + payload.deliveryId());
+            log.info("Routed delivery {} to {} (attempt {}) after HTTP {}",
+                payload.deliveryId(), topic, nextAttempt, statusCode);
         } else {
-            // Final failure: route to DLQ
             transactionTemplate.executeWithoutResult(status ->
                 deliveryRepository.updateStatus(payload.deliveryId(), DeliveryStatus.DEAD_LETTER)
             );
-            producerService.sendDlq(payload, errorMessage, statusCode);
-            log.warn("Exhausted retries for delivery {}. Routed to Dead-Letter Queue (DLQ).", payload.deliveryId());
+            producerService.await(producerService.sendDlq(payload, errorMessage, statusCode),
+                "DLQ routing of " + payload.deliveryId());
+            log.warn("Delivery {} routed to DLQ after attempt {} (HTTP {}, retryable={})",
+                payload.deliveryId(), currentAttempt, statusCode, isRetryable(statusCode));
         }
-    }
-
-    private RestClient getOrCreateRestClient(String targetEndpoint) {
-        String baseHost = extractHost(targetEndpoint);
-        return restClients.computeIfAbsent(baseHost, k -> restClientBuilder.build());
     }
 
     public static String extractHost(String endpoint) {

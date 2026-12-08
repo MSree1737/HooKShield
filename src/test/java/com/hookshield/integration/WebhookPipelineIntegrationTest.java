@@ -1,25 +1,23 @@
 package com.hookshield.integration;
 
-import com.hookshield.config.KafkaConfig;
 import com.hookshield.domain.entity.Tenant;
 import com.hookshield.domain.entity.TenantProviderConfig;
 import com.hookshield.domain.entity.WebhookDelivery;
 import com.hookshield.domain.enums.DeliveryStatus;
-import com.hookshield.domain.record.ReplayRequest;
 import com.hookshield.domain.record.ReplayResponse;
-import com.hookshield.domain.record.WebhookIngestPayload;
 import com.hookshield.repository.DlqIncidentReportRepository;
 import com.hookshield.repository.TenantProviderConfigRepository;
 import com.hookshield.repository.TenantRepository;
 import com.hookshield.repository.WebhookDeliveryRepository;
-import com.hookshield.service.*;
+import com.hookshield.service.DlqReplayService;
+import com.hookshield.service.HmacSignatureVerifier;
+import com.hookshield.service.IdempotencyService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIf;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.*;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -32,32 +30,39 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 
-import java.time.Instant;
-import java.util.*;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.*;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
- * End-to-end integration test verifying:
- * 1. Concurrent duplicate webhook ingestion and atomic deduplication swallow.
- * 2. Downstream HTTP 500 failure progression through retry-1m -> retry-5m -> DLQ and AI incident report triage.
- * 3. Replay API restoring dead-lettered webhooks back to the main inbound queue.
+ * End-to-end tests over real PostgreSQL (pgvector), Redis and Kafka. Every assertion goes
+ * through the actual HTTP ingress and Kafka consumers, not through service methods.
+ * Retry tiers run with 1s delays so the full 1m -> 5m -> 15m -> DLQ path completes in seconds.
  */
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @EnabledIf("isDockerAvailable")
-public class WebhookPipelineIntegrationTest {
+class WebhookPipelineIntegrationTest {
 
+    /**
+     * Locally, skip when Docker is absent. In CI (CI=true, set by GitHub Actions) never skip:
+     * if Docker is missing the tests must fail loudly rather than silently pass as "skipped",
+     * which is how this suite went unexecuted before.
+     */
     static boolean isDockerAvailable() {
-        return DockerClientFactory.instance().isDockerAvailable();
+        return System.getenv("CI") != null || DockerClientFactory.instance().isDockerAvailable();
     }
 
     @Container
     static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("pgvector/pgvector:pg16")
         .withDatabaseName("hookshield")
         .withUsername("hookshield")
-        .withPassword("hookshield_secret");
+        .withPassword("it_only_password");
 
     @Container
     static GenericContainer<?> redis = new GenericContainer<>(DockerImageName.parse("redis:7-alpine"))
@@ -68,183 +73,177 @@ public class WebhookPipelineIntegrationTest {
 
     @DynamicPropertySource
     static void configureProperties(DynamicPropertyRegistry registry) {
-        if (isDockerAvailable()) {
-            registry.add("spring.datasource.url", postgres::getJdbcUrl);
-            registry.add("spring.datasource.username", postgres::getUsername);
-            registry.add("spring.datasource.password", postgres::getPassword);
-            registry.add("spring.data.redis.host", redis::getHost);
-            registry.add("spring.data.redis.port", () -> redis.getMappedPort(6379));
-            registry.add("spring.kafka.bootstrap-servers", kafka::getBootstrapServers);
-        }
+        registry.add("spring.datasource.url", postgres::getJdbcUrl);
+        registry.add("spring.datasource.username", postgres::getUsername);
+        registry.add("spring.datasource.password", postgres::getPassword);
+        registry.add("spring.data.redis.host", redis::getHost);
+        registry.add("spring.data.redis.port", () -> redis.getMappedPort(6379));
+        registry.add("spring.kafka.bootstrap-servers", kafka::getBootstrapServers);
+        registry.add("hookshield.retry.delays", () -> "1s,1s,1s");
+        registry.add("hookshield.retry.max-pause", () -> "500ms");
+        registry.add("hookshield.ai.mock-enabled", () -> "true");
+        // The mock subscriber runs inside the app on localhost; allow-list it past the SSRF guard.
+        registry.add("hookshield.dispatch.allowed-hosts", () -> "localhost");
     }
 
     @LocalServerPort
     private int port;
 
-    @Autowired
-    private TestRestTemplate restTemplate;
+    @Autowired private TenantRepository tenantRepository;
+    @Autowired private TenantProviderConfigRepository providerConfigRepository;
+    @Autowired private WebhookDeliveryRepository deliveryRepository;
+    @Autowired private DlqIncidentReportRepository incidentReportRepository;
+    @Autowired private DlqReplayService dlqReplayService;
+    @Autowired private IdempotencyService idempotencyService;
 
-    @Autowired
-    private TenantRepository tenantRepository;
-
-    @Autowired
-    private TenantProviderConfigRepository providerConfigRepository;
-
-    @Autowired
-    private WebhookDeliveryRepository deliveryRepository;
-
-    @Autowired
-    private DlqIncidentReportRepository incidentReportRepository;
-
-    @Autowired
-    private WebhookDispatcherService dispatcherService;
-
-    @Autowired
-    private DlqReplayService dlqReplayService;
-
-    @Autowired
-    private IdempotencyService idempotencyService;
-
-    private UUID tenantId;
-    private static final String PROVIDER = "stripe";
+    private static final Duration PIPELINE_TIMEOUT = Duration.ofSeconds(60);
+    private static final String PROVIDER = "github";
     private static final String SECRET = "whsec_integration_test_secret_999";
+    private UUID tenantId;
 
     @BeforeEach
     void setUp() {
-        Tenant tenant = tenantRepository.save(new Tenant(null, "Enterprise Tenant " + UUID.randomUUID(), 1000, 2000));
+        Tenant tenant = tenantRepository.save(new Tenant(null, "IT Tenant " + UUID.randomUUID(), 1000, 2000));
         tenantId = tenant.getId();
-
-        TenantProviderConfig config = new TenantProviderConfig(
-            tenant,
-            PROVIDER,
-            SECRET,
-            "Stripe-Signature"
-        );
-        providerConfigRepository.save(config);
+        providerConfigRepository.save(new TenantProviderConfig(tenant, PROVIDER, SECRET, "X-Hub-Signature-256"));
     }
 
-    @Test
-    @DisplayName("1. Concurrent duplicate webhooks result in exactly one accepted execution and one duplicate discard")
-    void testConcurrentDuplicateIngestion() throws Exception {
-        String payload = "{\"event\":\"order.completed\",\"order_id\":\"ord_99999\"}";
-        String signature = HmacSignatureVerifier.computeHmacSha256Hex(payload, SECRET);
+    private String subscriber(int status) {
+        return "http://localhost:" + port + "/api/v1/webhooks/mock-subscriber?status=" + status;
+    }
+
+    private static final java.net.http.HttpClient HTTP = java.net.http.HttpClient.newHttpClient();
+
+    /** java.net.http instead of TestRestTemplate: HttpURLConnection throws on a 401 POST response. */
+    private ResponseEntity<String> ingest(String payload, String eventId, String target, String signature) {
         String url = "http://localhost:" + port + "/api/v1/webhooks/ingest/" + tenantId + "/" + PROVIDER;
+        java.net.http.HttpRequest request = java.net.http.HttpRequest.newBuilder(java.net.URI.create(url))
+            .header("Content-Type", "application/json")
+            .header("X-Hub-Signature-256", signature)
+            .header("X-Event-ID", eventId)
+            .header("X-HookShield-Target-Endpoint", target)
+            .POST(java.net.http.HttpRequest.BodyPublishers.ofString(payload))
+            .build();
+        try {
+            java.net.http.HttpResponse<String> r = HTTP.send(request, java.net.http.HttpResponse.BodyHandlers.ofString());
+            HttpHeaders headers = new HttpHeaders();
+            r.headers().map().forEach(headers::addAll);
+            return new ResponseEntity<>(r.body(), headers, HttpStatusCode.valueOf(r.statusCode()));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
 
-        HttpHeaders headers = new HttpHeaders();
-        headers.setContentType(MediaType.APPLICATION_JSON);
-        headers.set("Stripe-Signature", signature);
-        headers.set("X-Event-ID", "evt_unique_order_99999");
+    private ResponseEntity<String> ingestSigned(String payload, String eventId, String target) {
+        return ingest(payload, eventId, target, "sha256=" + HmacSignatureVerifier.computeHmacSha256Hex(payload, SECRET));
+    }
 
-        HttpEntity<String> request = new HttpEntity<>(payload, headers);
+    private UUID deliveryId(ResponseEntity<String> response) {
+        return UUID.fromString(response.getHeaders().getFirst("X-HookShield-Delivery-ID"));
+    }
 
-        // Send two concurrent requests with identical payloads and event IDs
-        int threads = 2;
-        ExecutorService executor = Executors.newFixedThreadPool(threads);
-        List<Callable<ResponseEntity<String>>> tasks = List.of(
-            () -> restTemplate.postForEntity(url, request, String.class),
-            () -> restTemplate.postForEntity(url, request, String.class)
-        );
+    @Test
+    @DisplayName("Valid webhook is accepted, persisted once and delivered (DISPATCHED)")
+    void validWebhookIsDelivered() {
+        ResponseEntity<String> response = ingestSigned("{\"event\":\"push\",\"n\":1}", "evt_valid_" + UUID.randomUUID(), subscriber(200));
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+        UUID id = deliveryId(response);
 
-        List<Future<ResponseEntity<String>>> futures = executor.invokeAll(tasks);
+        await().atMost(PIPELINE_TIMEOUT).untilAsserted(() ->
+            assertThat(deliveryRepository.findStatusById(id)).contains(DeliveryStatus.DISPATCHED));
+    }
+
+    @Test
+    @DisplayName("Duplicate webhooks (sequential and concurrent) produce exactly one delivery row, dispatched once")
+    void duplicatesAreProcessedOnce() throws Exception {
+        String payload = "{\"event\":\"order.completed\",\"order_id\":\"ord_99999\"}";
+        String eventId = "evt_dup_" + UUID.randomUUID();
+
+        // 1 + 1 sequential, then 4 concurrent copies of the same event.
         List<ResponseEntity<String>> responses = new ArrayList<>();
+        responses.add(ingestSigned(payload, eventId, subscriber(200)));
+        responses.add(ingestSigned(payload, eventId, subscriber(200)));
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        List<Future<ResponseEntity<String>>> futures = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            futures.add(pool.submit(() -> ingestSigned(payload, eventId, subscriber(200))));
+        }
         for (Future<ResponseEntity<String>> f : futures) {
-            responses.add(f.get(5, TimeUnit.SECONDS));
+            responses.add(f.get(30, TimeUnit.SECONDS));
         }
+        pool.shutdown();
+        responses.forEach(r -> assertThat(r.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED));
 
-        executor.shutdown();
-
-        // Both return 202 at ingress tier (<15ms SLA fast-ack)
-        for (ResponseEntity<String> resp : responses) {
-            assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
-        }
-
-        // At Tier 2 deduplication engine, exactly one lock is acquired, and second is rejected
-        String hash = idempotencyService.computeHash(tenantId, PROVIDER, payload, "evt_unique_order_99999");
-        boolean lockAvailable = idempotencyService.acquireIdempotencyLock(hash);
-        assertThat(lockAvailable).isFalse(); // Key already exists and locked
+        String hash = idempotencyService.computeHash(tenantId, PROVIDER, payload, eventId);
+        await().atMost(PIPELINE_TIMEOUT).untilAsserted(() -> {
+            WebhookDelivery d = deliveryRepository.findByIdempotencyHash(hash).orElseThrow();
+            assertThat(d.getStatus()).isEqualTo(DeliveryStatus.DISPATCHED);
+        });
+        // Give the remaining 5 copies time to be consumed, then confirm none created a second row.
+        Thread.sleep(3_000);
+        long rowsForEvent = deliveryRepository.findAll().stream()
+            .filter(d -> eventId.equals(d.getExternalEventId())).count();
+        assertThat(rowsForEvent).isEqualTo(1);
     }
 
     @Test
-    @DisplayName("2. Downstream HTTP 500 error progresses through retry pipeline to DLQ with AI incident triage")
-    void testFailureProgressionToDlqAndAiTriage() {
-        Tenant tenant = tenantRepository.findById(tenantId).orElseThrow();
-        UUID deliveryId = UUID.randomUUID();
-        String hash = "hash_failure_progression_" + deliveryId;
-
-        WebhookDelivery delivery = new WebhookDelivery(
-            tenant,
-            PROVIDER,
-            "evt_fail_1",
-            hash,
-            "{\"event\":\"payment.failed\"}",
-            "http://localhost:9999/broken-downstream"
-        );
-        delivery.setId(deliveryId);
-        deliveryRepository.save(delivery);
-
-        WebhookIngestPayload payload = new WebhookIngestPayload(
-            deliveryId,
-            tenantId,
-            PROVIDER,
-            "evt_fail_1",
-            "{\"event\":\"payment.failed\"}",
-            "http://localhost:9999/broken-downstream",
-            Map.of(),
-            0,
-            Instant.now()
-        );
-
-        // Attempt 0 Failure -> triggers retry-1m
-        dispatcherService.handleDispatchFailure(payload, "HTTP 500 Internal Server Error", 500);
-        WebhookDelivery d1 = deliveryRepository.findById(deliveryId).orElseThrow();
-        assertThat(d1.getStatus()).isEqualTo(DeliveryStatus.RETRYING);
-        assertThat(d1.getRetryCount()).isEqualTo(1);
-
-        // Attempt 1 Failure -> triggers retry-5m
-        dispatcherService.handleDispatchFailure(payload.withRetryCount(1), "HTTP 500 Internal Server Error", 500);
-        WebhookDelivery d2 = deliveryRepository.findById(deliveryId).orElseThrow();
-        assertThat(d2.getStatus()).isEqualTo(DeliveryStatus.RETRYING);
-        assertThat(d2.getRetryCount()).isEqualTo(2);
-
-        // Attempt 2 Failure -> triggers retry-15m
-        dispatcherService.handleDispatchFailure(payload.withRetryCount(2), "HTTP 500 Internal Server Error", 500);
-        WebhookDelivery d3 = deliveryRepository.findById(deliveryId).orElseThrow();
-        assertThat(d3.getStatus()).isEqualTo(DeliveryStatus.RETRYING);
-        assertThat(d3.getRetryCount()).isEqualTo(3);
-
-        // Attempt 3 Failure -> Exhausted -> routes to DLQ
-        dispatcherService.handleDispatchFailure(payload.withRetryCount(3), "HTTP 500 Internal Server Error", 500);
-        WebhookDelivery deadLetterDelivery = deliveryRepository.findById(deliveryId).orElseThrow();
-        assertThat(deadLetterDelivery.getStatus()).isEqualTo(DeliveryStatus.DEAD_LETTER);
+    @DisplayName("Bad signature is rejected with 401 and nothing is persisted")
+    void badSignatureIsRejected() {
+        String eventId = "evt_badsig_" + UUID.randomUUID();
+        ResponseEntity<String> response = ingest("{\"event\":\"push\"}", eventId, subscriber(200), "sha256=" + "00".repeat(32));
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(deliveryRepository.findAll().stream().noneMatch(d -> eventId.equals(d.getExternalEventId()))).isTrue();
     }
 
     @Test
-    @DisplayName("3. Replay API restores DLQ item back to the main processing queue")
-    void testReplayApiRestoresDlqItem() {
-        Tenant tenant = tenantRepository.findById(tenantId).orElseThrow();
-        UUID deliveryId = UUID.randomUUID();
-        String hash = "hash_replay_" + deliveryId;
+    @DisplayName("HTTP 500 walks retry-1m -> retry-5m -> retry-15m -> DLQ, then AI triage opens an incident")
+    void serverErrorGoesThroughAllRetryTiersToDlq() {
+        ResponseEntity<String> response = ingestSigned("{\"event\":\"payment.failed\"}", "evt_500_" + UUID.randomUUID(), subscriber(500));
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+        UUID id = deliveryId(response);
 
-        WebhookDelivery delivery = new WebhookDelivery(
-            tenant,
-            PROVIDER,
-            "evt_replay_1",
-            hash,
-            "{\"event\":\"invoice.payment_action_required\"}",
-            "http://localhost:8080/subscriber"
-        );
-        delivery.setId(deliveryId);
-        delivery.setStatus(DeliveryStatus.DEAD_LETTER);
-        deliveryRepository.save(delivery);
+        await().atMost(PIPELINE_TIMEOUT).untilAsserted(() -> {
+            WebhookDelivery d = deliveryRepository.findById(id).orElseThrow();
+            assertThat(d.getStatus()).isEqualTo(DeliveryStatus.DEAD_LETTER);
+            assertThat(d.getRetryCount()).isEqualTo(3);
+        });
+        await().atMost(PIPELINE_TIMEOUT).untilAsserted(() ->
+            assertThat(incidentReportRepository.findUnresolvedByDeliveryId(id)).hasSize(1));
+    }
 
-        // Call DLQ replay service
-        ReplayResponse replayResponse = dlqReplayService.replayDeliveries(null, null, List.of(deliveryId));
+    @Test
+    @DisplayName("Non-retryable 4xx (404) skips the retry tiers and goes straight to the DLQ")
+    void nonRetryableClientErrorGoesStraightToDlq() {
+        ResponseEntity<String> response = ingestSigned("{\"event\":\"x\"}", "evt_404_" + UUID.randomUUID(), subscriber(404));
+        UUID id = deliveryId(response);
 
-        assertThat(replayResponse.replayedCount()).isEqualTo(1);
-        assertThat(replayResponse.replayedIds()).contains(deliveryId);
+        await().atMost(PIPELINE_TIMEOUT).untilAsserted(() -> {
+            WebhookDelivery d = deliveryRepository.findById(id).orElseThrow();
+            assertThat(d.getStatus()).isEqualTo(DeliveryStatus.DEAD_LETTER);
+            assertThat(d.getRetryCount()).isZero();
+        });
+    }
 
-        WebhookDelivery replayedDelivery = deliveryRepository.findById(deliveryId).orElseThrow();
-        assertThat(replayedDelivery.getStatus()).isEqualTo(DeliveryStatus.REPLAYED);
-        assertThat(replayedDelivery.getRetryCount()).isEqualTo(0);
+    @Test
+    @DisplayName("Replay re-delivers a dead letter once the subscriber is fixed")
+    void replayRedeliversDeadLetter() {
+        ResponseEntity<String> response = ingestSigned("{\"event\":\"invoice\"}", "evt_replay_" + UUID.randomUUID(), subscriber(410));
+        UUID id = deliveryId(response);
+        await().atMost(PIPELINE_TIMEOUT).untilAsserted(() ->
+            assertThat(deliveryRepository.findStatusById(id)).contains(DeliveryStatus.DEAD_LETTER));
+        await().atMost(PIPELINE_TIMEOUT).untilAsserted(() ->
+            assertThat(incidentReportRepository.findUnresolvedByDeliveryId(id)).hasSize(1));
+
+        // Operator fixes the subscriber, then replays.
+        WebhookDelivery d = deliveryRepository.findById(id).orElseThrow();
+        d.setTargetEndpoint(subscriber(200));
+        deliveryRepository.save(d);
+
+        ReplayResponse replay = dlqReplayService.replayDeliveries(null, null, List.of(id));
+        assertThat(replay.replayedIds()).containsExactly(id);
+
+        await().atMost(PIPELINE_TIMEOUT).untilAsserted(() ->
+            assertThat(deliveryRepository.findStatusById(id)).contains(DeliveryStatus.DISPATCHED));
+        assertThat(incidentReportRepository.findUnresolvedByDeliveryId(id)).isEmpty();
     }
 }

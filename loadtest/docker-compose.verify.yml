@@ -1,0 +1,16 @@
+# LOCAL VERIFICATION ONLY - never use on the VM.
+# Adds a test subscriber ("sink") and lets the prod-profile app deliver to it over plain http.
+#   docker compose -f docker-compose.prod.yml -f loadtest/docker-compose.verify.yml --env-file .env up -d
+services:
+  sink:
+    image: python:3.12-alpine
+    networks: [edge]
+    volumes:
+      - ./loadtest/sink.py:/sink.py:ro
+    command: ["python", "-u", "/sink.py"]
+  app:
+    environment:
+      HOOKSHIELD_DISPATCH_ALLOW_HTTP: "true"
+      HOOKSHIELD_DISPATCH_ALLOWED_HOSTS: sink
+      # Short tiers so the retry -> DLQ path is observable in minutes, not 21 minutes.
+      HOOKSHIELD_RETRY_DELAYS: 20s,20s,20s

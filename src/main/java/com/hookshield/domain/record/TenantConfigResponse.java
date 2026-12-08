@@ -18,6 +18,8 @@ public record TenantConfigResponse(
         String providerName,
         String headerSignatureKey,
         String maskedSecret,
-        boolean active
+        boolean active,
+        String targetEndpoint,
+        boolean outboundSigningEnabled
     ) {}
 }
