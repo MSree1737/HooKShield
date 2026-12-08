@@ -140,10 +140,9 @@ public class AiDiagnosticService {
 
         if (cluster == null && matchedCluster.isPresent()) {
             cluster = matchedCluster.get();
-            cluster.incrementOccurrences();
-            clusterRepository.save(cluster);
-            log.info("Matched delivery {} to existing error cluster '{}' (occurrences: {})",
-                payload.deliveryId(), cluster.getClusterName(), cluster.getTotalOccurrences());
+            clusterRepository.incrementOccurrences(cluster.getId());
+            log.info("Matched delivery {} to existing error cluster '{}'",
+                payload.deliveryId(), cluster.getClusterName());
 
             diagnosis = new FailureDiagnosis(
                 cluster.getFailureCategory(),

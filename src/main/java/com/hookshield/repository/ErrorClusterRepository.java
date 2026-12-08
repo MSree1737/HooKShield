@@ -2,6 +2,7 @@ package com.hookshield.repository;
 
 import com.hookshield.domain.entity.ErrorCluster;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
@@ -35,6 +36,18 @@ public interface ErrorClusterRepository extends JpaRepository<ErrorCluster, UUID
      */
     @Query(value = "SELECT 1 FROM (SELECT pg_advisory_xact_lock(7342019)) AS l", nativeQuery = true)
     Integer lockClusterCreation();
+
+    /**
+     * Atomic in SQL: a load-increment-save would lose counts when two consumers hit the same
+     * existing cluster at once (the entity has no version column).
+     */
+    @Modifying(flushAutomatically = true)
+    @Query(value = """
+        UPDATE error_clusters
+        SET total_occurrences = total_occurrences + 1, updated_at = CURRENT_TIMESTAMP
+        WHERE id = :id
+        """, nativeQuery = true)
+    int incrementOccurrences(@Param("id") UUID id);
 
     @Query(value = """
         SELECT * FROM error_clusters

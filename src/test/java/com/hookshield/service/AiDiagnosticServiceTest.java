@@ -107,8 +107,8 @@ class AiDiagnosticServiceTest {
         DlqIncidentReport report = diagnosticService.triageFailure(payload, "Connection reset by peer", 503);
 
         assertThat(report).isNotNull();
-        assertThat(existingCluster.getTotalOccurrences()).isEqualTo(2);
-        verify(clusterRepository).save(existingCluster);
+        verify(clusterRepository).incrementOccurrences(existingCluster.getId());
+        verify(clusterRepository, never()).save(any(ErrorCluster.class));
         verify(metricsService).incrementDlqRouted("EPHEMERAL_NETWORK");
     }
 
