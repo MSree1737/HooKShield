@@ -76,6 +76,53 @@ public class IdempotencyService {
         }
     }
 
+    /**
+     * Batch form of {@link #isKnownProcessed}: one MGET. Returns the hashes Redis knows were
+     * forwarded; on any Redis error, an empty set (everything goes to the database check).
+     */
+    public java.util.Set<String> knownProcessed(java.util.List<String> hashes) {
+        if (hashes.isEmpty()) {
+            return java.util.Set.of();
+        }
+        try {
+            java.util.List<String> keys = hashes.stream().map(h -> IDEMPOTENCY_KEY_PREFIX + h).toList();
+            java.util.List<String> values = stringRedisTemplate.opsForValue().multiGet(keys);
+            java.util.Set<String> known = new java.util.HashSet<>();
+            if (values != null) {
+                for (int i = 0; i < hashes.size() && i < values.size(); i++) {
+                    if (PROCESSED.equals(values.get(i))) {
+                        known.add(hashes.get(i));
+                    }
+                }
+            }
+            return known;
+        } catch (Exception e) {
+            log.warn("Redis batch dedupe lookup failed ({}); falling back to the database check", e.getMessage());
+            return java.util.Set.of();
+        }
+    }
+
+    /** Batch form of {@link #markProcessed}: one pipelined round trip. Best effort. */
+    public void markProcessed(java.util.Collection<String> hashes) {
+        if (hashes.isEmpty()) {
+            return;
+        }
+        try {
+            stringRedisTemplate.executePipelined(new org.springframework.data.redis.core.SessionCallback<Object>() {
+                @Override
+                @SuppressWarnings("unchecked")
+                public Object execute(org.springframework.data.redis.core.RedisOperations operations) {
+                    for (String hash : hashes) {
+                        operations.opsForValue().set(IDEMPOTENCY_KEY_PREFIX + hash, PROCESSED, TTL_24_HOURS);
+                    }
+                    return null;
+                }
+            });
+        } catch (Exception e) {
+            log.warn("Failed to cache PROCESSED for {} hashes: {}", hashes.size(), e.getMessage());
+        }
+    }
+
     /** Clears the cached marker (used by replay so the replayed event is not short-circuited). */
     public void releaseLock(String hash) {
         try {

@@ -36,3 +36,29 @@ diverted ~47 000 deliveries to the retry tiers (shortened to 20 s for verificati
 DLQ - expected behaviour; nothing was lost and the DLQ is bulk-replayable.
 
 Reproduce: `loadtest/run.sh <tenant_id> <secret> "100 250 500 750" 45s` (see loadtest/verify.sh for setup).
+
+## Update: batched inbound inserts (2026-12-08)
+
+The bottleneck above (one insert, one commit and one serial Kafka ack per webhook in the inbound
+consumer) is gone: the consumer now takes up to 100 records per poll and does one Redis MGET, one
+tenant query, one `INSERT ... SELECT unnest(...) ON CONFLICT DO NOTHING RETURNING id`, and sends all
+dispatch records before waiting for their acks together. The UNIQUE constraint still decides
+duplicates; a failing batch is reprocessed record by record.
+
+**Inbound drain benchmark.** 20 000 webhooks preloaded into `webhook-inbound-raw` with the app
+stopped, then the app started and timed until all 20 000 rows existed (first to last `created_at`).
+Same machine (8-core laptop, Docker Desktop), same containers, dispatch to the in-app mock
+subscriber running concurrently, two runs each:
+
+| Version | Run 1 | Run 2 |
+|---|---|---|
+| Before (a20995c, per-record) | 403 rows/s (49.6 s) | 410 rows/s (48.8 s) |
+| After (batched) | 2 777 rows/s (7.2 s) | 2 935 rows/s (6.8 s) |
+
+All 80 000 deliveries reached DISPATCHED, none duplicated. Integration tests cover the batch path
+(`DeliveryLedgerBatchIntegrationTest`, including 4 concurrent consumers racing on the same events).
+
+**What this does not show.** It measures the inbound consumer alone, on different hardware from the
+table above. The end-to-end ceiling (HTTP ingress -> Kafka -> inbound -> dispatch) has not been
+re-measured; the earlier run had ingress itself saturating near 490 req/s on 2 vCPU, so expect the
+limit to move to ingress and dispatch. Re-run `loadtest/run.sh` on the target VM.

@@ -152,7 +152,7 @@ Edit `.env` on the VM, then apply. Each needs a restart of only the listed servi
 - **Scaling path:** bigger VM → move Postgres/Kafka to their own VM (hostnames are env vars) → 3-broker Kafka + Postgres replica → managed services. The app is stateless (dedupe in Postgres, retries in Kafka, schedules in Postgres), so more app instances behind Caddy work once the data services live elsewhere.
 
 ## 8. Measured performance
-See [`loadtest/RESULTS.md`](loadtest/RESULTS.md). In a 2-vCPU sandbox (everything plus k6 on two cores) it sustained about 250 webhooks/s end to end, with p99 466 ms at that rate. **Re-measure on the real VM** (`loadtest/run.sh`), because the sandbox's Kafka storage alone added 12–22 ms per ack.
+See [`loadtest/RESULTS.md`](loadtest/RESULTS.md). In a 2-vCPU sandbox (everything plus k6 on two cores) it sustained about 250 webhooks/s end to end, with p99 466 ms at that rate. **Re-measure on the real VM** (`loadtest/run.sh`), because the sandbox's Kafka storage alone added 12–22 ms per ack. That run predates batched inbound inserts, which removed its bottleneck (about 7x faster inbound drain in a local benchmark, same file), so the end-to-end ceiling must be re-measured.
 
 ## 9. Not verified
 - `deploy/vm/setup.sh` has not been run on a real VM (shellcheck-clean only). Run it on a fresh VM and keep a second SSH session open.
